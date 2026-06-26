@@ -1,0 +1,131 @@
+"""Evaluate a checkpoint with grammar-constrained beam search.
+
+Computes species / molecular-species / class / sequence accuracy on a split,
+broken out by label source (library vs in_silico vs curated), and optionally
+dumps per-prediction records (features + correctness) for confidence training.
+"""
+
+from __future__ import annotations
+
+import json
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from .data.vocab import Vocab
+from .data.dataset import LipidSpectraDataset, collate
+from .data.targets import parse_tokens
+from .model.lipnovo_model import build_model
+from .model.grammar import GrammarMasks
+from .chem.lipid_mass import CompositionMassModel
+from .decode import decode_batch
+from .metrics import MetricAccumulator
+
+
+def load_checkpoint(path, device):
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    return ckpt
+
+
+def run_decode_eval(model, loader, vocab, masks, mass_model, adduct_legend,
+                    ls_legend, cfg, device, enforce_sum=True, dump=None,
+                    progress=False, polarity_legend=None, adduct_known=False):
+    """Decode every batch in ``loader`` and accumulate accuracy metrics.
+
+    Shared by full evaluation ([`evaluate`]) and the in-training real-decode
+    validation (``train.decode_val``). When ``dump`` is a list, per-prediction
+    feature records (for confidence training) are appended to it.
+
+    ``adduct_known=False`` (default) hides the adduct from the encoder and infers
+    it (the realistic de-novo setting); ``True`` feeds the true adduct (oracle).
+    """
+    acc = MetricAccumulator()
+    iterator = tqdm(loader, desc="decode") if progress else loader
+    for batch in iterator:
+        batch = {k: v.to(device) for k, v in batch.items()}
+        results = decode_batch(model, batch, vocab, masks, cfg, mass_model,
+                               adduct_legend, polarity_legend, device=device,
+                               enforce_sum=enforce_sum, adduct_known=adduct_known)
+        target = batch["target"].cpu().tolist()
+        label_src = batch["label_source"].cpu().tolist()
+        true_adduct_ids = batch["adduct"].cpu().tolist()
+        for j, res in enumerate(results):
+            gold_toks = [vocab.tokens[i] for i in target[j] if i != vocab.pad_id]
+            gold = parse_tokens(gold_toks)
+            pred = res["comp"]
+            group = ls_legend[label_src[j]]
+            # adduct correctness only scored when the true adduct is known (!= <unk>)
+            true_aid = int(true_adduct_ids[j])
+            adduct_ok = None
+            if true_aid != 0:
+                adduct_ok = (res.get("adduct_id", -1) == true_aid)
+            acc.add(pred, gold, res["tokens"], gold_toks, group=group,
+                    mass_ok=res["mass_ok"], adduct_ok=adduct_ok)
+            if dump is not None:
+                sp = pred.species_key() == gold.species_key()
+                mol = pred.molecular_key() == gold.molecular_key()
+                dump.append({
+                    "logprob_norm": res["logprob_norm"], "logprob": res["logprob"],
+                    "ppm": res["ppm"], "mass_ok": int(res["mass_ok"]),
+                    "beam_gap": res["beam_gap"], "n_peaks": res["n_peaks"],
+                    "adduct": int(res.get("adduct_id", true_aid)),
+                    "adduct_prob": res.get("adduct_prob", float("nan")),
+                    "polarity": int(batch["polarity"][j]),
+                    "n_chains": len(pred.chains),
+                    "species_correct": int(sp), "molecular_correct": int(mol),
+                    "label_source": group,
+                })
+    return acc
+
+
+def evaluate(cfg: dict, ckpt_path: str, split: str = "val", device: str = "cuda",
+             limit: int | None = None, dump_path: str | None = None,
+             enforce_sum: bool = True, adduct_known: bool = False) -> dict:
+    device = torch.device(device if torch.cuda.is_available() else "cpu")
+    vocab = Vocab.load(cfg["data"]["vocab_path"])
+    proc = Path(cfg["data"]["processed_dir"])
+    meta = json.loads((proc / split / "meta.json").read_text())
+    adduct_legend = meta["adducts"]
+    ls_legend = meta["label_source"]
+    polarity_legend = meta["polarity"]
+
+    model = build_model(cfg, len(vocab), vocab.pad_id,
+                        len(meta["adducts"]), len(meta["polarity"])).to(device)
+    ckpt = load_checkpoint(ckpt_path, device)
+    model.load_state_dict(ckpt["model"]); model.eval()
+
+    masks = GrammarMasks(vocab)
+    mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"])
+
+    ds = LipidSpectraDataset(proc / split, vocab, augment=None,
+                             max_tokens=cfg["data"]["max_tokens"])
+    if limit:
+        ds.n = min(ds.n, limit)
+    loader = DataLoader(ds, batch_size=cfg["train"]["batch_size"], shuffle=False,
+                        num_workers=2, collate_fn=partial(collate, pad_id=vocab.pad_id))
+
+    dump = [] if dump_path else None
+    acc = run_decode_eval(model, loader, vocab, masks, mass_model, adduct_legend,
+                          ls_legend, cfg, device, enforce_sum=enforce_sum,
+                          dump=dump, progress=True, polarity_legend=polarity_legend,
+                          adduct_known=adduct_known)
+
+    report = acc.report()
+    if dump_path:
+        Path(dump_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(dump_path).write_text(json.dumps(dump), encoding="utf-8")
+    return report
+
+
+def print_report(report: dict) -> None:
+    print(f"\n{'group':<14}{'n':>8}{'class':>9}{'species':>9}{'molec':>9}"
+          f"{'seq':>9}{'mass_ok':>9}{'adduct':>9}")
+    for g in sorted(report, key=lambda g: (g != "all", g)):
+        r = report[g]
+        print(f"{g:<14}{r['n']:>8}{r['class_acc']:>9.3f}{r['species_acc']:>9.3f}"
+              f"{r['molecular_acc']:>9.3f}{r['seq_exact']:>9.3f}{r['mass_ok']:>9.3f}"
+              f"{r['adduct_acc']:>9.3f}")

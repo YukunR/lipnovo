@@ -1,0 +1,110 @@
+"""Training losses: cross-entropy, mass-consistency, and sum-consistency."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .data.targets import ROLE_TC, ROLE_TDB, ROLE_TOX, ROLE_CC, ROLE_CDB, ROLE_COX
+
+
+class LipNovoLoss(nn.Module):
+    """Combines token CE, neutral-mass regression, and sum-consistency.
+
+    Parameters
+    ----------
+    pad_id : int
+        Padding token id (ignored in CE and in the sum penalty).
+    int_value : torch.Tensor
+        ``(V,)`` integer value of each token id (0 for non-integer tokens), used
+        to compute the model's expected integer at each slot.
+    cfg_loss : dict
+        Loss weights (``w_ce``, ``w_mass``, ``w_sum``, ``sum_ramp_steps``).
+    """
+
+    def __init__(self, pad_id: int, int_value: torch.Tensor, cfg_loss: dict,
+                 label_smoothing: float = 0.1) -> None:
+        super().__init__()
+        self.pad_id = pad_id
+        self.register_buffer("int_value", int_value.float(), persistent=False)
+        self.w_ce = cfg_loss["w_ce"]
+        self.w_mass = cfg_loss["w_mass"]
+        self.w_sum = cfg_loss["w_sum"]
+        self.w_adduct = cfg_loss.get("w_adduct", 0.0)
+        # upweight experimental samples (vs idealized in-silico) in the CE; 1.0 =
+        # plain token-mean (original behaviour).
+        self.exp_weight = float(cfg_loss.get("experimental_weight", 1.0))
+        self.sum_ramp = max(int(cfg_loss.get("sum_ramp_steps", 0)), 1)
+        self.label_smoothing = label_smoothing
+
+    def _sum_penalty(self, logits, roles):
+        """Squared imbalance between expected chain sums and expected totals."""
+        probs = F.softmax(logits, dim=-1)
+        exp_val = probs @ self.int_value                 # (B, L) expected integer
+        out = logits.new_zeros(())
+
+        def total(role):  # (B,) sum of expected values at this role's positions
+            return (exp_val * (roles == role)).sum(dim=1)
+
+        for tot_role, chain_role in ((ROLE_TC, ROLE_CC),
+                                     (ROLE_TDB, ROLE_CDB),
+                                     (ROLE_TOX, ROLE_COX)):
+            has_chain = (roles == chain_role).any(dim=1)  # molecular-species only
+            diff = total(chain_role) - total(tot_role)
+            out = out + (diff[has_chain] ** 2).sum()
+        denom = roles.shape[0]
+        return out / max(denom, 1)
+
+    def forward(self, out: dict, batch: dict, step: int) -> dict:
+        logits = out["logits"]
+        target = batch["target"]
+        B, L, V = logits.shape
+        tok_ce = F.cross_entropy(
+            logits.reshape(-1, V), target.reshape(-1),
+            ignore_index=self.pad_id, label_smoothing=self.label_smoothing,
+            reduction="none").view(B, L)
+        mask = (target != self.pad_id).float()
+        # weight each sample's tokens; experimental (not unknown, not in-silico)
+        # are upweighted so the ~4% real spectra shape the model. exp_weight==1.0
+        # recovers the plain token-mean CE.
+        if self.exp_weight != 1.0 and "label_source" in batch:
+            ls = batch["label_source"]
+            is_exp = (ls != 0) & (ls != 2)                  # see preprocess legend
+            w = torch.where(is_exp, torch.full_like(mask[:, 0], self.exp_weight),
+                            torch.ones_like(mask[:, 0]))
+            wmask = mask * w[:, None]
+        else:
+            wmask = mask
+        ce = (tok_ce * wmask).sum() / wmask.sum().clamp_min(1.0)
+
+        mass = logits.new_zeros(())
+        if out.get("mass_pred") is not None:
+            nm = batch["neutral_mass"]
+            valid = torch.isfinite(nm)
+            if valid.any():
+                # scale to ~unit range (masses ~ hundreds of Da)
+                pred = out["mass_pred"][valid] / 1000.0
+                tgt = nm[valid] / 1000.0
+                mass = F.smooth_l1_loss(pred, tgt)
+
+        sum_pen = self._sum_penalty(logits, batch["roles"])
+        w_sum = self.w_sum * min(step / self.sum_ramp, 1.0)
+
+        # adduct prediction (ignore samples whose true adduct is <unk> = id 0)
+        adduct = logits.new_zeros(())
+        adduct_acc = logits.new_zeros(())
+        if out.get("adduct_logits") is not None and self.w_adduct > 0:
+            tgt = batch["adduct"]
+            adduct = F.cross_entropy(out["adduct_logits"], tgt, ignore_index=0)
+            with torch.no_grad():
+                sup = tgt != 0
+                if sup.any():
+                    pred = out["adduct_logits"].argmax(-1)
+                    adduct_acc = (pred[sup] == tgt[sup]).float().mean()
+
+        total = (self.w_ce * ce + self.w_mass * mass + w_sum * sum_pen
+                 + self.w_adduct * adduct)
+        return {"loss": total, "ce": ce.detach(), "mass": mass.detach(),
+                "sum": sum_pen.detach(), "adduct": adduct.detach(),
+                "adduct_acc": adduct_acc.detach(), "w_sum": torch.tensor(w_sum)}

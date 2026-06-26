@@ -1,0 +1,10 @@
+data_processed
+
+runs
+
+.vscode
+.claude
+# python bytecode / build artifacts
+__pycache__/
+*.pyc
+*.egg-info/

@@ -1,0 +1,319 @@
+"""Training loop: AMP, warmup+constant LR, grad clip, resumable checkpoints,
+TensorBoard + CSV logging, and periodic real beam-decode validation."""
+
+from __future__ import annotations
+
+import csv
+import json
+import time
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Subset
+from torch.utils.tensorboard import SummaryWriter
+
+from .data.vocab import Vocab
+from .data.dataset import LipidSpectraDataset, collate
+from .model.lipnovo_model import build_model
+from .model.grammar import GrammarMasks
+from .chem.lipid_mass import CompositionMassModel
+from .evaluate import run_decode_eval
+from .losses import LipNovoLoss
+
+
+def _seed_worker(worker_id: int, base_seed: int) -> None:
+    """Reseed each DataLoader worker's augmentation RNG distinctly.
+
+    Without this, every worker copies the dataset with the same ``seed`` and draws
+    an identical augmentation stream (correlated, low-diversity). Reseed from
+    ``(base_seed, worker_id)`` so augmentation is decorrelated across workers.
+    """
+    import torch.utils.data as _tud
+    info = _tud.get_worker_info()
+    if info is not None:
+        info.dataset._rng = np.random.default_rng([base_seed, worker_id])
+
+
+def build_loaders(cfg: dict, vocab: Vocab):
+    tcfg = cfg["train"]
+    proc = Path(cfg["data"]["processed_dir"])
+    train_ds = LipidSpectraDataset(proc / "train", vocab, augment=cfg["augment"],
+                                   max_tokens=cfg["data"]["max_tokens"], seed=tcfg["seed"])
+    val_ds = LipidSpectraDataset(proc / "val", vocab, augment=None,
+                                 max_tokens=cfg["data"]["max_tokens"])
+    coll = partial(collate, pad_id=vocab.pad_id)
+    train_loader = DataLoader(
+        train_ds, batch_size=tcfg["batch_size"], shuffle=True, drop_last=True,
+        num_workers=tcfg["num_workers"], collate_fn=coll, pin_memory=True,
+        persistent_workers=tcfg["num_workers"] > 0,
+        worker_init_fn=partial(_seed_worker, base_seed=tcfg["seed"]))
+    val_loader = DataLoader(
+        val_ds, batch_size=tcfg["batch_size"], shuffle=False,
+        num_workers=2, collate_fn=coll, pin_memory=True)
+    # fixed val subset for the slower real-decode metric (comparable across steps)
+    sub_n = min(tcfg.get("decode_val_size", 512), len(val_ds))
+    decode_loader = DataLoader(
+        Subset(val_ds, list(range(sub_n))), batch_size=tcfg["batch_size"],
+        shuffle=False, num_workers=2, collate_fn=coll, pin_memory=True)
+    return train_loader, val_loader, decode_loader
+
+
+def lr_lambda(step: int, warmup: int) -> float:
+    if step < warmup:
+        return step / max(warmup, 1)
+    return 1.0
+
+
+def param_groups(model, weight_decay: float):
+    """Two AdamW groups: decay the weight matrices, exempt 1-D params
+    (LayerNorm/bias) and embeddings — standard practice so decay regularizes
+    only the dense projections, not normalization scales or token vectors."""
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim <= 1 or "emb" in name.lower() or name.endswith("_token") \
+                or name.endswith("_missing"):
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    return [{"params": decay, "weight_decay": weight_decay},
+            {"params": no_decay, "weight_decay": 0.0}]
+
+
+def to_device(batch: dict, device) -> dict:
+    return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+
+
+@torch.no_grad()
+def quick_val(model, loss_fn, loader, device, pad_id, max_batches=20):
+    """Cheap, optimistic teacher-forced validation (loss + token/seq accuracy)."""
+    model.eval()
+    tot_ce = correct = tot_tok = seq_total = seq_correct = 0
+    i = -1
+    for i, batch in enumerate(loader):
+        if i >= max_batches:
+            break
+        batch = to_device(batch, device)
+        out = model(batch)
+        ld = loss_fn(out, batch, step=10**9)
+        tot_ce += float(ld["ce"])
+        pred = out["logits"].argmax(-1)
+        tgt = batch["target"]
+        mask = tgt != pad_id
+        correct += int(((pred == tgt) & mask).sum())
+        tot_tok += int(mask.sum())
+        seq_ok = ((pred == tgt) | ~mask).all(dim=1)
+        seq_correct += int(seq_ok.sum()); seq_total += tgt.shape[0]
+    model.train()
+    return {"val_ce": tot_ce / max(min(max_batches, i + 1), 1),
+            "val_tok_acc": correct / max(tot_tok, 1),
+            "val_seq_acc_tf": seq_correct / max(seq_total, 1)}
+
+
+def decode_val(model, decode_loader, vocab, masks, mass_model, meta, cfg, device):
+    """Honest de-novo validation: grammar-constrained beam decode on a subset.
+
+    Uses the realistic setting (adduct unknown -> inferred), so the number
+    reflects deployment, and reports adduct accuracy too.
+    """
+    acc = run_decode_eval(model, decode_loader, vocab, masks, mass_model,
+                          meta["adducts"], meta["label_source"], cfg, device,
+                          enforce_sum=True, progress=False,
+                          polarity_legend=meta["polarity"], adduct_known=False)
+    model.train()                       # beam_search flipped to eval()
+    r = acc.report().get("all", {})
+    return {"species": r.get("species_acc", 0.0),
+            "molecular": r.get("molecular_acc", 0.0),
+            "class": r.get("class_acc", 0.0),
+            "seq_exact": r.get("seq_exact", 0.0),
+            "mass_ok": r.get("mass_ok", 0.0),
+            "adduct": r.get("adduct_acc", 0.0)}
+
+
+# --------------------------------------------------------------------------- #
+# checkpointing
+# --------------------------------------------------------------------------- #
+def save_ckpt(path: Path, model, opt, sched, scaler, step, best_species, cfg, meta):
+    """Persist full training state so a run can resume exactly."""
+    torch.save({
+        "model": model.state_dict(),
+        "optimizer": opt.state_dict(),
+        "scheduler": sched.state_dict(),
+        "scaler": scaler.state_dict(),
+        "step": step,
+        "best_species": best_species,
+        "torch_rng": torch.get_rng_state(),
+        "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "numpy_rng": np.random.get_state(),
+        "cfg": cfg, "meta": meta,
+    }, path)
+
+
+def load_for_resume(path, model, opt, sched, scaler, device):
+    """Restore full state from a checkpoint; return (start_step, best_species)."""
+    ck = torch.load(path, map_location=device, weights_only=False)
+    model.load_state_dict(ck["model"])
+    if "optimizer" in ck:
+        opt.load_state_dict(ck["optimizer"])
+        sched.load_state_dict(ck["scheduler"])
+        scaler.load_state_dict(ck["scaler"])
+        torch.set_rng_state(ck["torch_rng"].cpu() if torch.is_tensor(ck["torch_rng"])
+                            else ck["torch_rng"])
+        if ck.get("cuda_rng") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all([s.cpu() for s in ck["cuda_rng"]])
+        if ck.get("numpy_rng") is not None:
+            np.random.set_state(ck["numpy_rng"])
+        print(f"Resumed from {path} at step {ck['step']} "
+              f"(best species {ck.get('best_species', 0.0):.4f})")
+        return int(ck["step"]), float(ck.get("best_species", 0.0))
+    print(f"Loaded weights only from {path} (no optimizer state); starting at step 0")
+    return 0, 0.0
+
+
+# --------------------------------------------------------------------------- #
+# csv logging
+# --------------------------------------------------------------------------- #
+CSV_FIELDS = ["step", "lr", "spec_per_s", "train_loss", "train_ce",
+              "val_ce", "val_tok_acc", "val_seq_acc_tf",
+              "decode_species", "decode_molecular", "decode_class",
+              "decode_seq_exact", "decode_mass_ok", "decode_adduct"]
+
+
+def _csv_append(path: Path, row: dict):
+    new = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=CSV_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerow({k: row.get(k, "") for k in CSV_FIELDS})
+
+
+# --------------------------------------------------------------------------- #
+# training
+# --------------------------------------------------------------------------- #
+def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
+          resume: str | None = None) -> None:
+    tcfg = cfg["train"]
+    torch.manual_seed(tcfg["seed"])
+    out_dir = Path(tcfg["out_dir"]); out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device(device if torch.cuda.is_available() else "cpu")
+
+    vocab = Vocab.load(cfg["data"]["vocab_path"])
+    meta = json.loads((Path(cfg["data"]["processed_dir"]) / "train" / "meta.json").read_text())
+    n_adducts, n_polarity = len(meta["adducts"]), len(meta["polarity"])
+
+    train_loader, val_loader, decode_loader = build_loaders(cfg, vocab)
+    model = build_model(cfg, len(vocab), vocab.pad_id, n_adducts, n_polarity).to(device)
+    print(f"Model params: {sum(p.numel() for p in model.parameters())/1e6:.1f}M "
+          f"| device {device} | vocab {len(vocab)}")
+
+    int_value = torch.tensor(vocab.int_value, dtype=torch.float32)
+    loss_fn = LipNovoLoss(vocab.pad_id, int_value, cfg["loss"],
+                          tcfg["label_smoothing"]).to(device)
+    opt = torch.optim.AdamW(param_groups(model, tcfg["weight_decay"]),
+                            lr=tcfg["lr"], betas=(0.9, 0.98))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, partial(lr_lambda, warmup=tcfg["warmup_steps"]))
+    scaler = torch.amp.GradScaler("cuda", enabled=tcfg["amp"])
+
+    # real-decode validation tools
+    masks = GrammarMasks(vocab)
+    mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"])
+
+    step, best_species = 0, 0.0
+    resume = resume or tcfg.get("resume")
+    if resume:
+        step, best_species = load_for_resume(resume, model, opt, sched, scaler, device)
+
+    writer = SummaryWriter(str(out_dir / "tb"))
+    csv_path = out_dir / "metrics.csv"
+    max_steps = max_steps or tcfg["max_steps"]
+    accum = tcfg["grad_accum"]
+    t0 = time.time()
+    model.train()
+    opt.zero_grad(set_to_none=True)
+
+    done = False
+    adrop = tcfg.get("adduct_dropout", 0.0)
+    while not done:
+        for batch in train_loader:
+            batch = to_device(batch, device)
+            if adrop > 0:  # hide the true adduct from the encoder with prob adrop
+                drop = torch.rand(batch["adduct_in"].shape, device=device) < adrop
+                batch["adduct_in"] = torch.where(
+                    drop, torch.zeros_like(batch["adduct_in"]), batch["adduct_in"])
+            with torch.amp.autocast("cuda", enabled=tcfg["amp"]):
+                out = model(batch)
+                ld = loss_fn(out, batch, step)
+                loss = ld["loss"] / accum
+            scaler.scale(loss).backward()
+
+            if (step + 1) % accum == 0:
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg["clip_grad"])
+                scaler.step(opt); scaler.update()
+                opt.zero_grad(set_to_none=True)
+                sched.step()
+
+            lv = {k: float(ld[k].detach()) for k in
+                  ("loss", "ce", "mass", "sum", "adduct", "adduct_acc")}
+            rate = (step + 1) * tcfg["batch_size"] / (time.time() - t0)
+
+            if step % tcfg["log_every"] == 0:
+                print(f"step {step:>7} | loss {lv['loss']:.4f} ce {lv['ce']:.4f} "
+                      f"mass {lv['mass']:.4f} sum {lv['sum']:.4f} "
+                      f"add {lv['adduct']:.3f} (acc {lv['adduct_acc']:.3f}) "
+                      f"| lr {sched.get_last_lr()[0]:.2e} "
+                      f"| {rate:.0f} spec/s")
+                for k in ("loss", "ce", "mass", "sum", "adduct", "adduct_acc"):
+                    writer.add_scalar(f"train/{k}", lv[k], step)
+                writer.add_scalar("train/lr", sched.get_last_lr()[0], step)
+
+            run_cheap = step > 0 and step % tcfg["val_every"] == 0
+            run_decode = step > 0 and step % tcfg["decode_val_every"] == 0
+            if run_cheap or run_decode:
+                row = {"step": step, "lr": sched.get_last_lr()[0],
+                       "spec_per_s": int(rate), "train_loss": lv["loss"],
+                       "train_ce": lv["ce"]}
+                if run_cheap:
+                    vm = quick_val(model, loss_fn, val_loader, device, vocab.pad_id)
+                    for k, v in vm.items():
+                        writer.add_scalar(f"val/{k}", v, step)
+                    row.update(vm)
+                    print(f"  [val] ce {vm['val_ce']:.4f} tok_acc {vm['val_tok_acc']:.4f} "
+                          f"seq_acc(tf) {vm['val_seq_acc_tf']:.4f}")
+                if run_decode:
+                    dm = decode_val(model, decode_loader, vocab, masks, mass_model,
+                                    meta, cfg, device)
+                    for k, v in dm.items():
+                        writer.add_scalar(f"valdecode/{k}", v, step)
+                    row.update({f"decode_{k}": v for k, v in dm.items()})
+                    print(f"  [decode] species {dm['species']:.4f} "
+                          f"molecular {dm['molecular']:.4f} class {dm['class']:.4f} "
+                          f"seq {dm['seq_exact']:.4f} adduct {dm['adduct']:.4f}")
+                    if dm["species"] > best_species:
+                        best_species = dm["species"]
+                        save_ckpt(out_dir / "best.pt", model, opt, sched, scaler,
+                                  step, best_species, cfg, meta)
+                        print(f"  -> new best.pt (species {best_species:.4f})")
+                _csv_append(csv_path, row)
+
+            if step > 0 and step % tcfg["ckpt_every"] == 0:
+                save_ckpt(out_dir / "last.pt", model, opt, sched, scaler, step,
+                          best_species, cfg, meta)
+                if tcfg.get("keep_periodic", True):
+                    save_ckpt(out_dir / f"step_{step}.pt", model, opt, sched, scaler,
+                              step, best_species, cfg, meta)
+
+            step += 1
+            if step >= max_steps:
+                done = True
+                break
+
+    save_ckpt(out_dir / "last.pt", model, opt, sched, scaler, step, best_species, cfg, meta)
+    writer.close()
+    print(f"Done. {step} steps in {(time.time()-t0)/60:.1f} min. "
+          f"Best val species acc {best_species:.4f}.")

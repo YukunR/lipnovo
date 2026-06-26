@@ -1,0 +1,94 @@
+# LipNovo baseline configuration.
+# All paths are absolute Windows paths; forward slashes work fine in Python.
+
+data:
+  curated_dir: "D:/TYX/LipidDatabase/out/2_curated"
+  processed_dir: "D:/TYX/LipNovo/data_processed"   # preprocess.py writes shards here
+  vocab_path: "D:/TYX/LipNovo/data_processed/vocab.json"
+  class_mass_path: "D:/TYX/LipNovo/data_processed/class_mass.json"
+  max_peaks: 128            # keep top-k peaks by intensity
+  max_tokens: 40            # safety cap on target length (data max ~23)
+
+model:
+  d_model: 256
+  n_heads: 8
+  ffn_mult: 4
+  enc_layers: 6
+  dec_layers: 6
+  max_pos: 64               # decoder positional table (target max len ~23)
+  dropout: 0.15             # encoder+decoder dropout (raised 0.1->0.15 for regularization)
+  mz_encoding: "fourier"    # "fourier" | "rope"
+  fourier_min_wavelength: 0.001
+  fourier_max_wavelength: 10000.0
+  use_isab: false           # Set-Transformer ISAB blocks (for dense spectra)
+  isab_inducing: 32
+  mass_head: true           # auxiliary neutral-mass regression head
+  adduct_head: true         # predict the adduct (id) from the precursor token
+
+train:
+  batch_size: 128
+  grad_accum: 1
+  lr: 0.0004
+  warmup_steps: 4000
+  max_steps: 400000
+  weight_decay: 0.02        # AdamW decay (norm/bias/embeddings exempted in train.py)
+  label_smoothing: 0.1
+  clip_grad: 1.0
+  amp: true
+  adduct_dropout: 0.5       # prob. of hiding the true adduct (<unk>) from the encoder
+  num_workers: 6
+  log_every: 50
+  val_every: 2000
+  decode_val_every: 8000    # steps between real beam-decode validations
+  decode_val_size: 512      # val records decoded for the honest metric
+  ckpt_every: 4000
+  keep_periodic: true       # keep step_{N}.pt snapshots (history)
+  resume: null              # checkpoint path to resume from (CLI --resume overrides)
+  seed: 17
+  out_dir: "D:/TYX/LipNovo/runs/aug_reg"   # new run; keeps runs/baseline (400k) for A/B
+
+loss:
+  w_ce: 1.0
+  w_mass: 0.1              # neutral-mass regression weight
+  w_sum: 0.05             # sum-consistency penalty weight
+  w_adduct: 0.5           # adduct-prediction cross-entropy weight
+  sum_ramp_steps: 4000    # linearly ramp w_sum from 0 over this many steps
+  experimental_weight: 3.0  # CE upweight for experimental (non in-silico) samples; 1.0 = off
+  w_recon: 0.0            # Phase-2 spectrum reconstruction (off in baseline)
+
+augment:
+  enabled: true
+  peak_dropout: 0.1        # prob. of dropping each peak
+  min_keep_peaks: 1
+  remove_low_intensity_p: 0.1
+  mz_jitter_ppm: 4.0       # gaussian sigma in ppm (applied to ALL samples)
+  intensity_jitter: 0.1    # relative gaussian sigma (order-preserving)
+  intensity_logwarp: 0.0   # log-normal intensity warp sigma (base: off)
+  noise_peaks_max: 3       # add up to this many random low-intensity peaks
+  noise_peak_intensity: 0.05
+  # heavier corruption applied ONLY to idealized in-silico spectra, to make them
+  # look experimental (overrides the base knobs above for label_source==in_silico)
+  insilico:
+    peak_dropout: 0.25
+    intensity_logwarp: 0.3
+    noise_peaks_max: 6
+    noise_peak_intensity: 0.1
+
+decode:
+  beam_size: 5
+  max_len: 40
+  mass_rerank: true
+  mass_ppm_tol: 10.0
+  mass_penalty: 2.0        # logprob penalty when implied mass is out of tolerance
+  infer_adduct: true       # at inference, infer the adduct (polarity known, adduct unknown)
+  adduct_mode: single      # "single" (one <unk> decode) | "enumerate" (re-decode per adduct)
+  adduct_prior_weight: 1.0 # weight on adduct-head log-prob vs mass consistency
+
+confidence:
+  hidden: 128
+  layers: 2
+  dropout: 0.1
+  lr: 0.001
+  epochs: 20
+  batch_size: 256
+  out_dir: "D:/TYX/LipNovo/runs/confidence"
