@@ -25,6 +25,13 @@ class LipNovo(nn.Module):
             # predict neutral mass from the precursor conditioning token (index 0)
             self.mass_head = nn.Sequential(
                 nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+            # start the head near the data mean so the relative/ppm mass loss
+            # begins at a moderate error (a zero-init head would imply a ~1e6 ppm
+            # error and a huge early gradient). No-op for the legacy Da loss.
+            init = model_cfg.get("mass_head_init", None)
+            if init is not None:
+                nn.init.zeros_(self.mass_head[-1].weight)
+                nn.init.constant_(self.mass_head[-1].bias, float(init))
         self.adduct_head = None
         if model_cfg.get("adduct_head", True):
             # predict the adduct id from the precursor conditioning token

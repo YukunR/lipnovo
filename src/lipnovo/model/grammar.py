@@ -15,11 +15,24 @@ Encodes the verified target grammar and enforces sum-consistency at decode time:
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
 from ..data.vocab import Vocab
+
+
+def load_class_chaincount(cfg: dict) -> dict | None:
+    """Load the class->max-chains table if configured and present, else None."""
+    p = (cfg.get("data") or {}).get("class_chaincount_path")
+    if not p:
+        return None
+    path = Path(p)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
 
 # expectation stages
 E_CAT, E_CLASS, E_MOD_OR_SUM, E_TC, E_TDB, E_TOX, \
@@ -29,7 +42,9 @@ E_CAT, E_CLASS, E_MOD_OR_SUM, E_TC, E_TDB, E_TOX, \
 class GrammarMasks:
     """Precomputed role masks for a vocabulary (numpy bool over vocab size)."""
 
-    def __init__(self, vocab: Vocab) -> None:
+    BIG = 1_000_000   # "no constraint" chain cap
+
+    def __init__(self, vocab: Vocab, class_max_chains: dict | None = None) -> None:
         self.vocab = vocab
         V = len(vocab)
         self.V = V
@@ -50,6 +65,17 @@ class GrammarMasks:
         self.m_chain = mask_of([vocab.chain_id])
         self.m_eos = mask_of([vocab.eos_id])
 
+        # Per-class hard cap on chain count (chemistry-true: the lipid class fixes
+        # how many acyl/alkyl chains can exist, e.g. LPC=1, PC=2, TG=3, CL=4).
+        # Indexed by class token id; BIG (no cap) for unseen/unknown classes so
+        # the constraint can only *cap* chains, never force a malformed sequence.
+        self.class_cap = np.full(V, self.BIG, dtype=np.int64)
+        if class_max_chains:
+            for cls, cap in class_max_chains.items():
+                if cls in vocab.stoi:
+                    self.class_cap[vocab.stoi[cls]] = int(cap)
+        self.has_class_cap = bool(class_max_chains)
+
     def int_le(self, r: int) -> np.ndarray:
         """Mask of integer tokens with value <= r."""
         return self.m_int & (self.int_value <= max(r, 0))
@@ -68,12 +94,13 @@ class GrammarState:
     rdb: int = 0
     rox: int = 0
     n_chains: int = 0
+    cap: int = GrammarMasks.BIG   # per-class max chains (set when class is read)
     finished: bool = False
     enforce_sum: bool = True
 
     def clone(self) -> "GrammarState":
         return GrammarState(self.masks, self.stage, self.tc, self.tdb, self.tox,
-                            self.rc, self.rdb, self.rox, self.n_chains,
+                            self.rc, self.rdb, self.rox, self.n_chains, self.cap,
                             self.finished, self.enforce_sum)
 
     def allowed(self) -> np.ndarray:
@@ -92,11 +119,17 @@ class GrammarState:
             if self.n_chains == 0:
                 allow |= m.m_chain | m.m_eos    # species-level may end here
             else:
-                if not self.enforce_sum or self.rc > 0:
+                room = self.n_chains < self.cap   # class-specific chain-count cap
+                if room and (not self.enforce_sum or self.rc > 0):
                     allow |= m.m_chain
                 if not self.enforce_sum or (self.rc == 0 and self.rdb == 0 and self.rox == 0):
                     allow |= m.m_eos
                 if not allow.any():             # deadlock fallback
+                    allow |= m.m_eos
+            # never start more chains than the class permits
+            if self.n_chains >= self.cap:
+                allow &= ~m.m_chain
+                if not allow.any():
                     allow |= m.m_eos
             return allow
         if s == E_PREFIX_OR_C:
@@ -120,6 +153,7 @@ class GrammarState:
         if s == E_CAT:
             self.stage = E_CLASS
         elif s == E_CLASS:
+            self.cap = int(m.class_cap[tok_id])   # per-class chain-count cap
             self.stage = E_MOD_OR_SUM
         elif s == E_MOD_OR_SUM:
             # stay until <SUM> is emitted (allows zero-or-more modifier tokens)

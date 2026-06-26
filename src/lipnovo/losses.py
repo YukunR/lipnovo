@@ -36,6 +36,16 @@ class LipNovoLoss(nn.Module):
         # plain token-mean (original behaviour).
         self.exp_weight = float(cfg_loss.get("experimental_weight", 1.0))
         self.sum_ramp = max(int(cfg_loss.get("sum_ramp_steps", 0)), 1)
+        # mass-head loss: "ppm" = scale-invariant relative error (default), "da" =
+        # legacy scaled-Da smooth-L1. ppm keeps a meaningful gradient/weight across
+        # the whole m/z range instead of collapsing to ~0 once the prediction is
+        # roughly right (the Da term goes quadratic-near-zero and vanishes).
+        self.mass_loss = str(cfg_loss.get("mass_loss", "ppm"))
+        self.mass_beta = float(cfg_loss.get("mass_beta_ppm", 3000.0))  # huber knee, ppm
+        self.mass_clamp = float(cfg_loss.get("mass_ppm_clamp", 1.0e6))  # tail/nan guard
+        # ramp w_mass from 0 so the (relatively large, early) ppm error can't
+        # dominate the gradient budget before the head locks onto precursor m/z.
+        self.mass_ramp = max(int(cfg_loss.get("mass_ramp_steps", 1)), 1)
         self.label_smoothing = label_smoothing
 
     def _sum_penalty(self, logits, roles):
@@ -81,15 +91,24 @@ class LipNovoLoss(nn.Module):
         mass = logits.new_zeros(())
         if out.get("mass_pred") is not None:
             nm = batch["neutral_mass"]
-            valid = torch.isfinite(nm)
+            valid = torch.isfinite(nm) & (nm > 0)
             if valid.any():
-                # scale to ~unit range (masses ~ hundreds of Da)
-                pred = out["mass_pred"][valid] / 1000.0
-                tgt = nm[valid] / 1000.0
-                mass = F.smooth_l1_loss(pred, tgt)
+                pred = out["mass_pred"][valid]
+                tgt = nm[valid]
+                if self.mass_loss == "da":
+                    # legacy: scale to ~unit range (masses ~ hundreds of Da)
+                    mass = F.smooth_l1_loss(pred / 1000.0, tgt / 1000.0)
+                else:
+                    # scale-invariant relative error in ppm; huber knee at
+                    # mass_beta ppm, clamped only to guard tails/NaNs.
+                    rel_ppm = ((pred - tgt) / tgt * 1.0e6).clamp(
+                        -self.mass_clamp, self.mass_clamp)
+                    mass = F.smooth_l1_loss(rel_ppm, torch.zeros_like(rel_ppm),
+                                            beta=self.mass_beta)
 
         sum_pen = self._sum_penalty(logits, batch["roles"])
         w_sum = self.w_sum * min(step / self.sum_ramp, 1.0)
+        w_mass = self.w_mass * min(step / self.mass_ramp, 1.0)
 
         # adduct prediction (ignore samples whose true adduct is <unk> = id 0)
         adduct = logits.new_zeros(())
@@ -103,7 +122,7 @@ class LipNovoLoss(nn.Module):
                     pred = out["adduct_logits"].argmax(-1)
                     adduct_acc = (pred[sup] == tgt[sup]).float().mean()
 
-        total = (self.w_ce * ce + self.w_mass * mass + w_sum * sum_pen
+        total = (self.w_ce * ce + w_mass * mass + w_sum * sum_pen
                  + self.w_adduct * adduct)
         return {"loss": total, "ce": ce.detach(), "mass": mass.detach(),
                 "sum": sum_pen.detach(), "adduct": adduct.detach(),

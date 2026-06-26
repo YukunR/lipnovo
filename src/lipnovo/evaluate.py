@@ -20,7 +20,7 @@ from .data.vocab import Vocab
 from .data.dataset import LipidSpectraDataset, collate
 from .data.targets import parse_tokens
 from .model.lipnovo_model import build_model
-from .model.grammar import GrammarMasks
+from .model.grammar import GrammarMasks, load_class_chaincount
 from .chem.lipid_mass import CompositionMassModel
 from .decode import decode_batch
 from .metrics import MetricAccumulator
@@ -98,7 +98,7 @@ def evaluate(cfg: dict, ckpt_path: str, split: str = "val", device: str = "cuda"
     ckpt = load_checkpoint(ckpt_path, device)
     model.load_state_dict(ckpt["model"]); model.eval()
 
-    masks = GrammarMasks(vocab)
+    masks = GrammarMasks(vocab, load_class_chaincount(cfg))
     mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"])
 
     ds = LipidSpectraDataset(proc / split, vocab, augment=None,

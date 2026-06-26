@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import time
 from functools import partial
 from pathlib import Path
@@ -17,7 +18,7 @@ from torch.utils.tensorboard import SummaryWriter
 from .data.vocab import Vocab
 from .data.dataset import LipidSpectraDataset, collate
 from .model.lipnovo_model import build_model
-from .model.grammar import GrammarMasks
+from .model.grammar import GrammarMasks, load_class_chaincount
 from .chem.lipid_mass import CompositionMassModel
 from .evaluate import run_decode_eval
 from .losses import LipNovoLoss
@@ -60,10 +61,22 @@ def build_loaders(cfg: dict, vocab: Vocab):
     return train_loader, val_loader, decode_loader
 
 
-def lr_lambda(step: int, warmup: int) -> float:
+def lr_lambda(step: int, warmup: int, total_steps: int | None = None,
+              min_ratio: float = 0.0) -> float:
+    """Linear warmup, then either constant (default) or cosine decay to min_ratio.
+
+    Cosine decay activates only when ``total_steps`` is given (> warmup); otherwise
+    LR stays flat after warmup (legacy/baseline behaviour). The constant-LR plateau
+    is the documented cause of the baseline's "wasted epochs", so the full retrain
+    enables cosine via ``train.lr_decay``.
+    """
     if step < warmup:
         return step / max(warmup, 1)
-    return 1.0
+    if not total_steps or total_steps <= warmup:
+        return 1.0
+    prog = min(max((step - warmup) / max(total_steps - warmup, 1), 0.0), 1.0)
+    cos = 0.5 * (1.0 + math.cos(math.pi * prog))
+    return min_ratio + (1.0 - min_ratio) * cos
 
 
 def param_groups(model, weight_decay: float):
@@ -215,12 +228,18 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
                           tcfg["label_smoothing"]).to(device)
     opt = torch.optim.AdamW(param_groups(model, tcfg["weight_decay"]),
                             lr=tcfg["lr"], betas=(0.9, 0.98))
+    # cosine decay to lr_min_ratio over (lr_decay_steps or max_steps) when enabled;
+    # else flat after warmup (legacy).
+    decay_total = (tcfg.get("lr_decay_steps") or tcfg["max_steps"]) \
+        if tcfg.get("lr_decay", False) else None
     sched = torch.optim.lr_scheduler.LambdaLR(
-        opt, partial(lr_lambda, warmup=tcfg["warmup_steps"]))
+        opt, partial(lr_lambda, warmup=tcfg["warmup_steps"],
+                     total_steps=decay_total,
+                     min_ratio=tcfg.get("lr_min_ratio", 0.0)))
     scaler = torch.amp.GradScaler("cuda", enabled=tcfg["amp"])
 
     # real-decode validation tools
-    masks = GrammarMasks(vocab)
+    masks = GrammarMasks(vocab, load_class_chaincount(cfg))
     mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"])
 
     step, best_species = 0, 0.0

@@ -62,12 +62,15 @@ class EncoderLayer(nn.Module):
 class SpectrumEncoder(nn.Module):
     """Embeds peaks + conditioning into an encoder memory.
 
-    Conditioning is prepended as two never-padded tokens: a precursor token
-    (precursor m/z + adduct + polarity) and a metadata token (collision energy +
-    normalized RT, each with a missing-value flag).
+    Conditioning is prepended as three never-padded tokens: a precursor token
+    (precursor m/z + adduct + polarity), a collision-energy token, and a
+    retention-time token (each metadata value with its own missing-value flag).
+    RT gets its own token (rather than being summed with CE) so the model can
+    attend to it independently — RT carries real composition signal (reversed-
+    phase elution tracks equivalent carbon number).
     """
 
-    N_COND = 2
+    N_COND = 3
 
     def __init__(self, cfg: dict, n_adducts: int, n_polarity: int) -> None:
         super().__init__()
@@ -87,7 +90,8 @@ class SpectrumEncoder(nn.Module):
         self.ce_missing = nn.Parameter(torch.zeros(d))
         self.rt_missing = nn.Parameter(torch.zeros(d))
         self.prec_token = nn.Parameter(torch.zeros(d))
-        self.meta_token = nn.Parameter(torch.zeros(d))
+        self.ce_token = nn.Parameter(torch.zeros(d))
+        self.rt_token = nn.Parameter(torch.zeros(d))
 
         self.layers = nn.ModuleList([
             EncoderLayer(d, cfg["n_heads"], cfg["ffn_mult"], cfg["dropout"])
@@ -100,7 +104,6 @@ class SpectrumEncoder(nn.Module):
         return mz_feat + it_feat
 
     def _cond_tokens(self, batch):
-        d = self.d
         prec = batch["precursor_mz"]
         prec = torch.nan_to_num(prec, nan=0.0)
         prec_emb = self.prec_proj(self.fourier(prec)) \
@@ -109,12 +112,13 @@ class SpectrumEncoder(nn.Module):
             + self.prec_token
         ce = batch["ce"]; ce_missing = ~torch.isfinite(ce)
         ce_emb = self.ce_proj(self.fourier(torch.nan_to_num(ce, nan=0.0)))
-        ce_emb = torch.where(ce_missing[:, None], self.ce_missing[None, :], ce_emb)
+        ce_emb = torch.where(ce_missing[:, None], self.ce_missing[None, :], ce_emb) \
+            + self.ce_token
         rt = batch["rt"]; rt_missing = ~torch.isfinite(rt)
         rt_emb = self.rt_proj(self.fourier(torch.nan_to_num(rt, nan=0.0)))
-        rt_emb = torch.where(rt_missing[:, None], self.rt_missing[None, :], rt_emb)
-        meta_emb = ce_emb + rt_emb + self.meta_token
-        return torch.stack([prec_emb, meta_emb], dim=1)  # (B, 2, d)
+        rt_emb = torch.where(rt_missing[:, None], self.rt_missing[None, :], rt_emb) \
+            + self.rt_token
+        return torch.stack([prec_emb, ce_emb, rt_emb], dim=1)  # (B, 3, d)
 
     def forward(self, batch):
         mz, intensity, peak_mask = batch["mz"], batch["intensity"], batch["peak_mask"]
