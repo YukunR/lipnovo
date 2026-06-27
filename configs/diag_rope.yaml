@@ -1,0 +1,92 @@
+# DIAGNOSTIC ROPE — D2 winner config (da loss, A2+A3) but mz_encoding: rope instead of fourier.
+# Tests whether m/z RoPE rotation helps vs the (winning) Fourier additive encoding.
+data:
+  curated_dir: "D:/TYX/LipidDatabase/out/2_curated"
+  processed_dir: "D:/TYX/LipNovo/data_processed"
+  vocab_path: "D:/TYX/LipNovo/data_processed/vocab.json"
+  class_mass_path: "D:/TYX/LipNovo/data_processed/class_mass.json"
+  class_chaincount_path: "D:/TYX/LipNovo/data_processed/class_chaincount.json"
+  max_peaks: 128
+  max_tokens: 40
+
+model:
+  d_model: 256
+  n_heads: 8
+  ffn_mult: 4
+  enc_layers: 6
+  dec_layers: 6
+  max_pos: 64
+  dropout: 0.1
+  mz_encoding: "rope"
+  fourier_min_wavelength: 0.005     # still used for the additive peak m/z features
+  fourier_max_wavelength: 4000.0
+  use_isab: false
+  isab_inducing: 32
+  mass_head: true
+  mass_head_init: 800.0
+  adduct_head: true
+
+train:
+  batch_size: 128
+  grad_accum: 1
+  lr: 0.0004
+  warmup_steps: 4000
+  max_steps: 24500
+  weight_decay: 0.00001
+  label_smoothing: 0.1
+  clip_grad: 1.0
+  amp: true
+  adduct_dropout: 0.5
+  num_workers: 6
+  log_every: 100
+  val_every: 4000
+  decode_val_every: 8000
+  decode_val_size: 512
+  ckpt_every: 24000
+  keep_periodic: false
+  resume: null
+  seed: 17
+  out_dir: "D:/TYX/LipNovo/runs/diag_rope"
+
+loss:
+  w_ce: 1.0
+  w_mass: 0.1                 # baseline da weight
+  w_sum: 0.05
+  w_adduct: 0.5
+  sum_ramp_steps: 4000
+  w_recon: 0.0
+  experimental_weight: 1.0
+  mass_loss: "da"            # REVERTED to baseline da
+  mass_beta_ppm: 3000.0
+  mass_ramp_steps: 4000
+  mass_ppm_clamp: 1000000.0
+
+augment:
+  enabled: true
+  peak_dropout: 0.1
+  min_keep_peaks: 1
+  remove_low_intensity_p: 0.1
+  mz_jitter_ppm: 3.0
+  intensity_jitter: 0.1
+  intensity_logwarp: 0.0
+  noise_peaks_max: 3
+  noise_peak_intensity: 0.05
+
+decode:
+  beam_size: 5
+  max_len: 40
+  mass_rerank: true
+  mass_ppm_tol: 10.0
+  mass_penalty: 2.0
+  infer_adduct: true
+  adduct_mode: single
+  adduct_prior_weight: 1.0
+
+confidence:
+  hidden: 128
+  layers: 2
+  dropout: 0.1
+  lr: 0.001
+  epochs: 20
+  batch_size: 256
+  out_dir: "D:/TYX/LipNovo/runs/_diag_conf"

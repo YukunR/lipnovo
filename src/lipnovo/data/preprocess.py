@@ -45,6 +45,23 @@ POLARITY = ["unknown", "positive", "negative"]
 LABEL_SOURCE = ["unknown", "library", "in_silico", "curated", "standard"]
 
 
+def recover_polarity(rec: dict) -> str:
+    """Polarity from the field, else inferred from the adduct sign (many curated
+    records have polarity=null but a polarity-determinate adduct, e.g. [M+H]+)."""
+    p = rec.get("polarity")
+    if p in ("positive", "negative"):
+        return p
+    for fld in ("adduct", "raw_adduct"):
+        a = rec.get(fld)
+        if isinstance(a, str):
+            a = a.strip()
+            if a.endswith("+"):
+                return "positive"
+            if a.endswith("-"):
+                return "negative"
+    return "unknown"
+
+
 def _select_peaks(mz: list[float], inten: list[float], max_peaks: int):
     """Top-k peaks by intensity, re-sorted by m/z; intensities scaled /100."""
     n = min(len(mz), len(inten))
@@ -73,11 +90,13 @@ def build_split(path: Path, out_dir: Path, vocab: Vocab, max_peaks: int,
     class_idx: dict[str, int] = {}
     source_legend: list[str] = []
     source_idx: dict[str, int] = {}
+    ik_legend: list[str] = []          # InChIKey connectivity blocks (first 14 chars)
+    ik_idx: dict[str, int] = {}
 
     mz_all, it_all, peak_off = [], [], [0]
     tok_all, tok_off = [], [0]
     precursor, adduct, polarity, ce, rt, nmass = [], [], [], [], [], []
-    label_source, class_id, source_id = [], [], []
+    label_source, class_id, source_id, inchikey_id = [], [], [], []
     n = n_skip = 0
 
     for rec in iter_jsonl(path, limit=limit):
@@ -99,7 +118,7 @@ def build_split(path: Path, out_dir: Path, vocab: Vocab, max_peaks: int,
 
         precursor.append(rec.get("precursor_mz") if rec.get("precursor_mz") is not None else np.nan)
         adduct.append(adduct_idx.get(rec.get("adduct"), 0))
-        polarity.append(pol_idx.get(rec.get("polarity") or "unknown", 0))
+        polarity.append(pol_idx.get(recover_polarity(rec), 0))
         col = rec.get("collision") or {}
         ce.append(col.get("energy") if col.get("energy") is not None else np.nan)
         rt.append(rec.get("rt_normalized") if rec.get("rt_normalized") is not None else np.nan)
@@ -114,6 +133,16 @@ def build_split(path: Path, out_dir: Path, vocab: Vocab, max_peaks: int,
         if src not in source_idx:
             source_idx[src] = len(source_legend); source_legend.append(src)
         source_id.append(source_idx[src])
+        # InChIKey connectivity block (first 14 chars) = molecule identity for pairing;
+        # id 0 reserved for missing.
+        ik = rec.get("inchikey")
+        ikb = ik[:14] if isinstance(ik, str) and len(ik) >= 14 else None
+        if ikb is None:
+            inchikey_id.append(0)
+        else:
+            if ikb not in ik_idx:
+                ik_idx[ikb] = len(ik_legend) + 1; ik_legend.append(ikb)  # +1: 0=missing
+            inchikey_id.append(ik_idx[ikb])
         n += 1
 
     def _save(name, arr, dtype):
@@ -133,13 +162,18 @@ def build_split(path: Path, out_dir: Path, vocab: Vocab, max_peaks: int,
     _save("label_source.npy", label_source, np.int8)
     _save("class_id.npy", class_id, np.int16)
     _save("source.npy", source_id, np.int8)
+    _save("inchikey_id.npy", inchikey_id, np.int32)
 
     meta = {
         "n": n, "n_skip": n_skip, "max_peaks": max_peaks,
         "adducts": ADDUCTS, "polarity": POLARITY, "label_source": LABEL_SOURCE,
         "classes": class_legend, "sources": source_legend,
+        "n_inchikeys": len(ik_legend),
     }
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    # InChIKey block legend (index i -> inchikey_id i+1; id 0 = missing). Separate
+    # file (can be ~500k lines for train) so meta.json stays small.
+    (out_dir / "inchikeys.json").write_text(json.dumps(ik_legend), encoding="utf-8")
     return meta
 
 

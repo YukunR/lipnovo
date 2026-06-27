@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 
 from .data.vocab import Vocab
-from .data.dataset import LipidSpectraDataset, collate
+from .data.dataset import LipidSpectraDataset, PairedLipidDataset, collate, collate_pairs
 from .model.lipnovo_model import build_model
 from .model.grammar import GrammarMasks, load_class_chaincount
 from .chem.lipid_mass import CompositionMassModel
@@ -34,29 +34,45 @@ def _seed_worker(worker_id: int, base_seed: int) -> None:
     import torch.utils.data as _tud
     info = _tud.get_worker_info()
     if info is not None:
-        info.dataset._rng = np.random.default_rng([base_seed, worker_id])
+        rng = np.random.default_rng([base_seed, worker_id])
+        info.dataset._rng = rng
+        if getattr(info.dataset, "base", None) is not None:   # PairedLipidDataset wraps base
+            info.dataset.base._rng = np.random.default_rng([base_seed, worker_id, 1])
 
 
 def build_loaders(cfg: dict, vocab: Vocab):
     tcfg = cfg["train"]
     proc = Path(cfg["data"]["processed_dir"])
-    train_ds = LipidSpectraDataset(proc / "train", vocab, augment=cfg["augment"],
-                                   max_tokens=cfg["data"]["max_tokens"], seed=tcfg["seed"])
+    pair = cfg["data"].get("pair_spectra", False)
+    if pair:
+        train_ds = PairedLipidDataset(proc / "train", vocab, augment=cfg["augment"],
+                                      max_tokens=cfg["data"]["max_tokens"], seed=tcfg["seed"],
+                                      pair_dropout=cfg["data"].get("pair_dropout", 0.0))
+        train_coll = partial(collate_pairs, pad_id=vocab.pad_id)
+    else:
+        train_ds = LipidSpectraDataset(proc / "train", vocab, augment=cfg["augment"],
+                                       max_tokens=cfg["data"]["max_tokens"], seed=tcfg["seed"])
+        train_coll = partial(collate, pad_id=vocab.pad_id)
+    # val/decode stay SINGLE-MODE (flat) — the regression guard + honest single-mode metric.
     val_ds = LipidSpectraDataset(proc / "val", vocab, augment=None,
                                  max_tokens=cfg["data"]["max_tokens"])
     coll = partial(collate, pad_id=vocab.pad_id)
     train_loader = DataLoader(
         train_ds, batch_size=tcfg["batch_size"], shuffle=True, drop_last=True,
-        num_workers=tcfg["num_workers"], collate_fn=coll, pin_memory=True,
+        num_workers=tcfg["num_workers"], collate_fn=train_coll, pin_memory=True,
         persistent_workers=tcfg["num_workers"] > 0,
         worker_init_fn=partial(_seed_worker, base_seed=tcfg["seed"]))
     val_loader = DataLoader(
         val_ds, batch_size=tcfg["batch_size"], shuffle=False,
         num_workers=2, collate_fn=coll, pin_memory=True)
-    # fixed val subset for the slower real-decode metric (comparable across steps)
+    # fixed val subset for the slower real-decode metric (comparable across steps).
+    # UPDATE 4: use a fixed-seed RANDOM sample, not range(sub_n) — the first 512 val
+    # rows are 100% `library` (zero `curated`/MassSpecGym), so range(512) hid the
+    # curated collapse entirely. A random sample is representative (~22% curated).
     sub_n = min(tcfg.get("decode_val_size", 512), len(val_ds))
+    sub_idx = np.random.default_rng(tcfg["seed"]).permutation(len(val_ds))[:sub_n]
     decode_loader = DataLoader(
-        Subset(val_ds, list(range(sub_n))), batch_size=tcfg["batch_size"],
+        Subset(val_ds, sub_idx.tolist()), batch_size=tcfg["batch_size"],
         shuffle=False, num_workers=2, collate_fn=coll, pin_memory=True)
     return train_loader, val_loader, decode_loader
 
@@ -165,6 +181,18 @@ def save_ckpt(path: Path, model, opt, sched, scaler, step, best_species, cfg, me
     }, path)
 
 
+def load_weights_only(path, model, device):
+    """Warm start: load ONLY model weights (fresh optimizer + LR schedule, step 0).
+    Use to continue from a prior checkpoint while re-running a full warmup→cosine LR
+    cycle on (possibly changed) data — e.g. after the single-mode-breadth fix."""
+    ck = torch.load(path, map_location=device, weights_only=False)
+    sd = ck.get("model", ck)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    if missing or unexpected:
+        print(f"[init-from] missing={list(missing)} unexpected={list(unexpected)}")
+    print(f"Warm start from {path}: weights loaded, fresh optimizer + LR schedule (step 0)")
+
+
 def load_for_resume(path, model, opt, sched, scaler, device):
     """Restore full state from a checkpoint; return (start_step, best_species)."""
     ck = torch.load(path, map_location=device, weights_only=False)
@@ -208,7 +236,7 @@ def _csv_append(path: Path, row: dict):
 # training
 # --------------------------------------------------------------------------- #
 def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
-          resume: str | None = None) -> None:
+          resume: str | None = None, init_from: str | None = None) -> None:
     tcfg = cfg["train"]
     torch.manual_seed(tcfg["seed"])
     out_dir = Path(tcfg["out_dir"]); out_dir.mkdir(parents=True, exist_ok=True)
@@ -228,9 +256,10 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
                           tcfg["label_smoothing"]).to(device)
     opt = torch.optim.AdamW(param_groups(model, tcfg["weight_decay"]),
                             lr=tcfg["lr"], betas=(0.9, 0.98))
-    # cosine decay to lr_min_ratio over (lr_decay_steps or max_steps) when enabled;
-    # else flat after warmup (legacy).
-    decay_total = (tcfg.get("lr_decay_steps") or tcfg["max_steps"]) \
+    # cosine decay to lr_min_ratio over (lr_decay_steps or the effective max_steps,
+    # honoring a --max-steps override) when enabled; else flat after warmup (legacy).
+    eff_max_steps = max_steps or tcfg["max_steps"]
+    decay_total = (tcfg.get("lr_decay_steps") or eff_max_steps) \
         if tcfg.get("lr_decay", False) else None
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, partial(lr_lambda, warmup=tcfg["warmup_steps"],
@@ -240,12 +269,18 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
 
     # real-decode validation tools
     masks = GrammarMasks(vocab, load_class_chaincount(cfg))
-    mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"])
+    mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"],
+                                           cfg["data"].get("class_exact_mass_path"))
 
     step, best_species = 0, 0.0
     resume = resume or tcfg.get("resume")
+    init_from = init_from or tcfg.get("init_from")
     if resume:
         step, best_species = load_for_resume(resume, model, opt, sched, scaler, device)
+        if init_from:
+            print("[warn] both resume and init_from given; using resume (ignoring init_from)")
+    elif init_from:
+        load_weights_only(init_from, model, device)   # warm start: fresh optimizer + LR
 
     writer = SummaryWriter(str(out_dir / "tb"))
     csv_path = out_dir / "metrics.csv"
@@ -257,6 +292,7 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
 
     done = False
     adrop = tcfg.get("adduct_dropout", 0.0)
+    pdrop = tcfg.get("polarity_dropout", 0.0)
     while not done:
         for batch in train_loader:
             batch = to_device(batch, device)
@@ -264,6 +300,13 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
                 drop = torch.rand(batch["adduct_in"].shape, device=device) < adrop
                 batch["adduct_in"] = torch.where(
                     drop, torch.zeros_like(batch["adduct_in"]), batch["adduct_in"])
+            if pdrop > 0:  # hide polarity (->unknown=0) with prob pdrop so the decoder
+                # reads the spectrum instead of the polarity->in-silico-domain shortcut
+                # (UPDATE 4: positive token alone collapses messy curated 0.736->0.182).
+                # Works for both single ([B]) and paired ([B,S]) polarity tensors.
+                drop = torch.rand(batch["polarity"].shape, device=device) < pdrop
+                batch["polarity"] = torch.where(
+                    drop, torch.zeros_like(batch["polarity"]), batch["polarity"])
             with torch.amp.autocast("cuda", enabled=tcfg["amp"]):
                 out = model(batch)
                 ld = loss_fn(out, batch, step)

@@ -99,7 +99,8 @@ def evaluate(cfg: dict, ckpt_path: str, split: str = "val", device: str = "cuda"
     model.load_state_dict(ckpt["model"]); model.eval()
 
     masks = GrammarMasks(vocab, load_class_chaincount(cfg))
-    mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"])
+    mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"],
+                                           cfg["data"].get("class_exact_mass_path"))
 
     ds = LipidSpectraDataset(proc / split, vocab, augment=None,
                              max_tokens=cfg["data"]["max_tokens"])

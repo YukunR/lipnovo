@@ -10,6 +10,7 @@ data:
   vocab_path: "D:/TYX/LipNovo/data_processed/vocab.json"
   class_mass_path: "D:/TYX/LipNovo/data_processed/class_mass.json"
   class_chaincount_path: "D:/TYX/LipNovo/data_processed/class_chaincount.json"
+  class_exact_mass_path: "D:/TYX/LipNovo/data_processed/class_exact_mass.json"
   max_peaks: 128
   max_tokens: 40
 

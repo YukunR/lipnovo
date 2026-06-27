@@ -114,12 +114,18 @@ class LipNovoLoss(nn.Module):
         adduct = logits.new_zeros(())
         adduct_acc = logits.new_zeros(())
         if out.get("adduct_logits") is not None and self.w_adduct > 0:
-            tgt = batch["adduct"]
-            adduct = F.cross_entropy(out["adduct_logits"], tgt, ignore_index=0)
+            al = out["adduct_logits"]
+            if al.dim() == 3:                       # (B,S,A) slotted -> per present slot
+                tgt = batch["adduct"]               # (B,S)
+                pres = batch["slot_present"]
+                al = al[pres]; tgt = tgt[pres]      # (N,A), (N,)
+            else:
+                tgt = batch["adduct"]               # (B,)
+            adduct = F.cross_entropy(al, tgt, ignore_index=0)
             with torch.no_grad():
                 sup = tgt != 0
                 if sup.any():
-                    pred = out["adduct_logits"].argmax(-1)
+                    pred = al.argmax(-1)
                     adduct_acc = (pred[sup] == tgt[sup]).float().mean()
 
         total = (self.w_ce * ce + w_mass * mass + w_sum * sum_pen

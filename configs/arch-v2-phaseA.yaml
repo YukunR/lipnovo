@@ -1,0 +1,98 @@
+# LipNovo Phase A: ppm mass loss + class-chain-count prior + RT-token + Fourier tuning.
+# Mirrors the GOOD baseline (runs/baseline/best.pt cfg: dropout 0.1, wd 1e-5,
+# mz_jitter 3ppm, experimental_weight off) and changes ONLY the Phase A items, so
+# any delta vs runs/baseline is attributable to these changes.
+
+data:
+  curated_dir: "D:/TYX/LipidDatabase/out/2_curated"
+  processed_dir: "D:/TYX/LipNovo/data_processed"
+  vocab_path: "D:/TYX/LipNovo/data_processed/vocab.json"
+  class_mass_path: "D:/TYX/LipNovo/data_processed/class_mass.json"
+  class_chaincount_path: "D:/TYX/LipNovo/data_processed/class_chaincount.json"  # A2
+  max_peaks: 128
+  max_tokens: 40
+
+model:
+  d_model: 256
+  n_heads: 8
+  ffn_mult: 4
+  enc_layers: 6
+  dec_layers: 6
+  max_pos: 64
+  dropout: 0.1             # good-baseline value (NOT the 0.15 aug_reg variant)
+  mz_encoding: "fourier"
+  fourier_min_wavelength: 0.005    # A4: was 0.001; ~2x the 3ppm resolution floor
+  fourier_max_wavelength: 4000.0   # A4: was 10000; ~2x max m/z (1633), non-aliasing
+  use_isab: false
+  isab_inducing: 32
+  mass_head: true
+  mass_head_init: 800.0   # A1: bias-init head near mean neutral mass for stable ppm loss
+  adduct_head: true
+
+train:
+  batch_size: 128
+  grad_accum: 1
+  lr: 0.0004
+  warmup_steps: 4000
+  max_steps: 120000        # converges ~60-80k; best.pt selected on decode-val
+  weight_decay: 0.00001    # good-baseline value (NOT 0.02)
+  label_smoothing: 0.1
+  clip_grad: 1.0
+  amp: true
+  adduct_dropout: 0.5
+  num_workers: 6
+  log_every: 50
+  val_every: 2000
+  decode_val_every: 8000
+  decode_val_size: 512
+  ckpt_every: 4000
+  keep_periodic: true
+  resume: null
+  seed: 17
+  out_dir: "D:/TYX/LipNovo/runs/arch-v2-phaseA"
+
+loss:
+  w_ce: 1.0
+  w_mass: 0.05               # calibrated w/ ppm loss (A/B vs da ref: comparable CE)
+  w_sum: 0.05
+  w_adduct: 0.5
+  sum_ramp_steps: 4000
+  w_recon: 0.0
+  experimental_weight: 1.0   # OFF (the 3.0 upweight hurt; see project memory)
+  mass_loss: "ppm"           # A1: "ppm" relative error | "da" legacy scaled-Da
+  mass_beta_ppm: 3000.0      # A1: huber knee (ppm); wide knee => grad scales w/ error,
+                             #     fastest mass decline at comparable CE (A/B-tuned).
+                             #     NOTE: ~adduct-shift ambiguity floors error at ~1-3%
+                             #     on the 50% adduct-dropped samples, so don't expect ppm-level.
+  mass_ramp_steps: 4000      # A1: ramp w_mass from 0 so early ppm error can't dominate
+  mass_ppm_clamp: 1000000.0  # A1: tail/NaN guard only
+
+augment:
+  enabled: true
+  peak_dropout: 0.1
+  min_keep_peaks: 1
+  remove_low_intensity_p: 0.1
+  mz_jitter_ppm: 3.0         # good-baseline value
+  intensity_jitter: 0.1
+  intensity_logwarp: 0.0     # off
+  noise_peaks_max: 3
+  noise_peak_intensity: 0.05
+
+decode:
+  beam_size: 5
+  max_len: 40
+  mass_rerank: true
+  mass_ppm_tol: 10.0
+  mass_penalty: 2.0
+  infer_adduct: true
+  adduct_mode: single
+  adduct_prior_weight: 1.0
+
+confidence:
+  hidden: 128
+  layers: 2
+  dropout: 0.1
+  lr: 0.001
+  epochs: 20
+  batch_size: 256
+  out_dir: "D:/TYX/LipNovo/runs/archv2-phaseA_confidence"

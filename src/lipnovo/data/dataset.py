@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,9 @@ class LipidSpectraDataset(Dataset):
         self.label_source = mm("label_source.npy")
         self.class_id = mm("class_id.npy")
         self.source = mm("source.npy")
+        # InChIKey connectivity-block id (Phase B pairing); absent in old shards.
+        ik_path = self.dir / "inchikey_id.npy"
+        self.inchikey_id = np.load(ik_path, mmap_mode="r") if ik_path.exists() else None
         self.n = len(self.peak_off) - 1
         self._rng = np.random.default_rng(seed)
 
@@ -138,7 +142,7 @@ class LipidSpectraDataset(Dataset):
 
 
 def collate(batch: list[dict], pad_id: int) -> dict:
-    """Pad peaks and token sequences; build boolean padding masks."""
+    """Pad peaks and token sequences; build boolean padding masks (single-mode)."""
     B = len(batch)
     max_p = max(int(b["mz"].numel()) for b in batch)
     max_t = max(int(b["target"].numel()) for b in batch)
@@ -167,3 +171,123 @@ def collate(batch: list[dict], pad_id: int) -> dict:
         "neutral_mass": stack("neutral_mass"), "label_source": stack("label_source"),
         "class_id": stack("class_id"), "source": stack("source"), "index": stack("index"),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Phase B: paired (pos+neg) dataset and slotted collate
+# --------------------------------------------------------------------------- #
+_SLOT_KEYS = ("mz", "intensity", "precursor_mz", "adduct", "adduct_in",
+              "polarity", "ce", "rt")
+
+
+class PairedLipidDataset(Dataset):
+    """Yields up to S=2 spectrum slots of one molecule, sharing one label.
+
+    Units = paired molecules (sample one pos + one neg per access, fresh each epoch)
+    + single-mode rows (pos-only / neg-only molecules). Rows of molecules reclaimed
+    into the held-out fusion-eval set are excluded entirely.
+
+    Labels follow the locked contract: a 2-slot example uses the molecule's
+    MOST-RESOLVED annotation (``target_idx``); a 1-slot example (pos-only/neg-only,
+    or a 2-slot example collapsed by ``pair_dropout``) uses that spectrum's OWN
+    annotation — so single spectra are never taught to predict chains they don't show.
+    """
+
+    def __init__(self, shard_dir: str | Path, vocab: Vocab, augment: dict | None = None,
+                 max_tokens: int = 40, seed: int = 0, pair_dropout: float = 0.0) -> None:
+        self.base = LipidSpectraDataset(shard_dir, vocab, augment, max_tokens, seed)
+        self.pair_dropout = float(pair_dropout)
+        self._rng = np.random.default_rng(seed)
+        d = Path(shard_dir)
+
+        pz = np.load(d / "pairs.npz")
+        self.target_idx = pz["target_idx"]
+        self.pos_off, self.pos_idx = pz["pos_off"], pz["pos_idx"]
+        self.neg_off, self.neg_idx = pz["neg_off"], pz["neg_idx"]
+        self.M = len(self.target_idx)
+
+        # Single units = ALL non-held-out rows (paired molecules' spectra appear BOTH
+        # as single units — preserving full in-silico breadth, the key generalization
+        # asset — AND inside paired units, which add fusion learning on top). Only the
+        # reclaimed fusion-eval molecules are excluded from training.
+        consumed = np.zeros(self.base.n, dtype=bool)
+        heldout_file = d.parent / "heldout_blocks.json"
+        if heldout_file.exists():
+            blocks = set(json.loads(heldout_file.read_text()))
+            legend = json.loads((d / "inchikeys.json").read_text())  # id-1 -> block
+            ik = self.base.inchikey_id
+            held_ids = {i + 1 for i, b in enumerate(legend) if b in blocks}
+            if held_ids:
+                consumed |= np.isin(ik, list(held_ids))
+        self.single_rows = np.nonzero(~consumed)[0]
+
+    def __len__(self) -> int:
+        return self.M + len(self.single_rows)
+
+    def _label_from(self, item: dict) -> dict:
+        return {k: item[k] for k in ("dec_in", "target", "roles", "neutral_mass",
+                                     "class_id", "label_source", "index")}
+
+    def _slot_from(self, item: dict) -> dict:
+        return {k: item[k] for k in _SLOT_KEYS}
+
+    def __getitem__(self, j: int) -> dict:
+        if j >= self.M:                                   # single-mode unit
+            i = int(self.single_rows[j - self.M])
+            it = self.base[i]
+            return {"slots": [self._slot_from(it)], **self._label_from(it)}
+        # paired molecule: sample one pos + one neg
+        m = j
+        pi = self.pos_idx[self.pos_off[m]:self.pos_off[m + 1]]
+        ni = self.neg_idx[self.neg_off[m]:self.neg_off[m + 1]]
+        pos = int(pi[self._rng.integers(len(pi))])
+        neg = int(ni[self._rng.integers(len(ni))])
+        drop = self.pair_dropout > 0 and self._rng.random() < self.pair_dropout
+        if drop:                                          # collapse to one slot -> OWN label
+            keep = pos if self._rng.random() < 0.5 else neg
+            it = self.base[keep]
+            return {"slots": [self._slot_from(it)], **self._label_from(it)}
+        pos_it, neg_it = self.base[pos], self.base[neg]   # 2 slots -> most-resolved label
+        label_it = self.base[int(self.target_idx[m])]
+        return {"slots": [self._slot_from(pos_it), self._slot_from(neg_it)],
+                **self._label_from(label_it)}
+
+
+def collate_pairs(batch: list[dict], pad_id: int, n_slots: int = 2) -> dict:
+    """Pad to fixed S=n_slots slots. Per-slot peaks/conditioning + slot_present mask;
+    shared (molecule-level) label tensors. Single-slot examples leave slot 1 absent."""
+    B = len(batch)
+    max_p = max((s["mz"].numel() for b in batch for s in b["slots"]), default=1)
+    max_p = max(max_p, 1)
+    max_t = max(int(b["target"].numel()) for b in batch)
+
+    mz = torch.zeros(B, n_slots, max_p)
+    inten = torch.zeros(B, n_slots, max_p)
+    peak_mask = torch.ones(B, n_slots, max_p, dtype=torch.bool)         # True = pad
+    slot_present = torch.zeros(B, n_slots, dtype=torch.bool)
+    scal = {k: torch.zeros(B, n_slots, dtype=(torch.long if k in
+            ("adduct", "adduct_in", "polarity") else torch.float32))
+            for k in ("precursor_mz", "adduct", "adduct_in", "polarity", "ce", "rt")}
+
+    dec_in = torch.full((B, max_t), pad_id, dtype=torch.long)
+    target = torch.full((B, max_t), pad_id, dtype=torch.long)
+    roles = torch.zeros(B, max_t, dtype=torch.long)
+
+    for j, b in enumerate(batch):
+        for s, slot in enumerate(b["slots"][:n_slots]):
+            p = slot["mz"].numel()
+            mz[j, s, :p] = slot["mz"]; inten[j, s, :p] = slot["intensity"]
+            peak_mask[j, s, :p] = False; slot_present[j, s] = True
+            for k in scal:
+                scal[k][j, s] = slot[k]
+        t = b["target"].numel()
+        dec_in[j, :t] = b["dec_in"]; target[j, :t] = b["target"]; roles[j, :t] = b["roles"]
+
+    stack = lambda k: torch.stack([b[k] for b in batch])  # noqa: E731
+    out = {"mz": mz, "intensity": inten, "peak_mask": peak_mask,
+           "slot_present": slot_present, "dec_in": dec_in, "target": target, "roles": roles,
+           "neutral_mass": stack("neutral_mass"), "label_source": stack("label_source"),
+           "class_id": stack("class_id"), "index": stack("index")}
+    out.update(scal)
+    return out
+

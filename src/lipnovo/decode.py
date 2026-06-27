@@ -23,35 +23,15 @@ EPS = 1e-9
 
 
 @torch.no_grad()
-def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
-                mass_model: CompositionMassModel | None = None,
-                adduct_legend: list[str] | None = None,
-                device=None, enforce_sum: bool = True,
-                infer_adduct: bool = False,
-                polarity_legend: list[str] | None = None):
-    """Return a list (length B) of dicts with the top prediction and features.
-
-    When ``infer_adduct`` is True the adduct is treated as unknown: for each
-    candidate identity we pick the best adduct (consistent with the known
-    polarity) by combining the adduct-head prior with precursor-mass consistency.
-    Otherwise the adduct in ``batch["adduct"]`` is used (oracle / known adduct).
-    """
+def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum):
+    """Grammar-constrained beam search over a precomputed encoder memory.
+    Returns (seqs, scores, finished, top2_gap). Shared by single-mode and fused decode."""
     dcfg = cfg["decode"]
     beam = dcfg["beam_size"]
     max_len = dcfg["max_len"]
-    device = device or next(model.parameters()).device
-    model.eval()
-
-    mem, mem_add_mask = model.encode(batch)            # (B, M, d), (B,1,1,M)
     B = mem.shape[0]
     V = len(vocab)
 
-    # adduct-head prior (computed from this encode; uses batch["adduct_in"])
-    adduct_probs = None
-    if infer_adduct and getattr(model, "adduct_head", None) is not None:
-        adduct_probs = torch.softmax(model.adduct_head(mem[:, 0]), dim=-1).cpu().numpy()
-
-    # expand memory to (B*beam, ...)
     d = mem.shape[-1]; M = mem.shape[1]
     mem_e = mem.unsqueeze(1).expand(B, beam, M, d).reshape(B * beam, M, d)
     mam_e = mem_add_mask.unsqueeze(1).expand(B, beam, 1, 1, M).reshape(B * beam, 1, 1, M)
@@ -62,7 +42,6 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
     scores[:, 0] = 0.0
     finished = torch.zeros(B, beam, dtype=torch.bool, device=device)
     states = [[new_state(masks, enforce_sum) for _ in range(beam)] for _ in range(B)]
-    # second-best running margin tracker (for confidence)
     top2_gap = torch.zeros(B, device=device)
 
     allow_np = np.zeros((B * beam, V), dtype=bool)   # reused CPU buffer
@@ -72,7 +51,6 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
         logits = model.decoder(dec_in, mem_e, mam_e)[:, -1, :]   # (B*beam, V)
         logp = torch.log_softmax(logits, dim=-1)
 
-        # grammar + sum-consistency mask per beam (fill on CPU, one H2D copy)
         allow_np[:] = False
         for b in range(B):
             for k in range(beam):
@@ -85,7 +63,6 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
         masked_logp = torch.where(allow_buf, logp, torch.full_like(logp, NEG))
         masked_logp = masked_logp.view(B, beam, V)
 
-        # finished beams: fixed score, contribute 0 at <PAD> and NEG elsewhere
         pad_row = torch.full_like(masked_logp, NEG)
         pad_row[:, :, vocab.pad_id] = 0.0
         masked_logp = torch.where(finished.unsqueeze(-1), pad_row, masked_logp)
@@ -97,7 +74,6 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
         tok = top_idx % V
 
         if t == 0:
-            # record gap between best two first-step expansions for confidence
             fs = (scores[:, :1] + masked_logp[:, 0]).topk(2, dim=-1).values
             top2_gap = (fs[:, 0] - fs[:, 1]).clamp(min=0)
 
@@ -119,7 +95,34 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
         seqs, states, finished, scores = new_seqs, new_states, new_finished, top_scores
         if bool(finished.all()):
             break
+    return seqs, scores, finished, top2_gap
 
+
+@torch.no_grad()
+def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
+                mass_model: CompositionMassModel | None = None,
+                adduct_legend: list[str] | None = None,
+                device=None, enforce_sum: bool = True,
+                infer_adduct: bool = False,
+                polarity_legend: list[str] | None = None):
+    """Return a list (length B) of dicts with the top prediction and features.
+
+    When ``infer_adduct`` is True the adduct is treated as unknown: for each
+    candidate identity we pick the best adduct (consistent with the known
+    polarity) by combining the adduct-head prior with precursor-mass consistency.
+    Otherwise the adduct in ``batch["adduct"]`` is used (oracle / known adduct).
+    """
+    device = device or next(model.parameters()).device
+    model.eval()
+    mem, mem_add_mask = model.encode(batch)            # (B, M, d), (B,1,1,M)
+
+    # adduct-head prior (computed from this encode; uses batch["adduct_in"])
+    adduct_probs = None
+    if infer_adduct and getattr(model, "adduct_head", None) is not None:
+        adduct_probs = torch.softmax(model.adduct_head(mem[:, 0]), dim=-1).cpu().numpy()
+
+    seqs, scores, finished, top2_gap = _beam_core(
+        model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum)
     return _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
                      mass_model, adduct_legend, device,
                      infer_adduct=infer_adduct, adduct_probs=adduct_probs,
@@ -237,6 +240,67 @@ def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
 
 def _set_adduct_in(batch, ids):
     batch["adduct_in"] = ids
+
+
+@torch.no_grad()
+def decode_fused(model, batch, vocab, masks, cfg, mass_model, adduct_legend,
+                 device=None, enforce_sum=True):
+    """Phase B PRIMARY dual-mode path: one co-attending forward over an S-slot batch
+    (``mz`` shape (B,S,P) + ``slot_present``) → one structure per molecule. True
+    per-slot adducts are fed to the encoder (known at eval); mass consistency is
+    checked against each present slot, rewarding a candidate consistent with either
+    mode. Returns the same per-prediction dict shape as ``beam_search``."""
+    device = device or next(model.parameters()).device
+    model.eval()
+    batch["adduct_in"] = batch["adduct"]                       # (B,S) true adducts
+    mem, mem_add_mask = model.encode(batch)
+    seqs, scores, _finished, top2_gap = _beam_core(
+        model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum)
+
+    dcfg = cfg["decode"]
+    B, beam = scores.shape
+    tol, pen = dcfg["mass_ppm_tol"], dcfg["mass_penalty"]
+    prec = batch["precursor_mz"].detach().cpu().numpy()        # (B,S)
+    add = batch["adduct"].detach().cpu().numpy()               # (B,S)
+    present = batch["slot_present"].detach().cpu().numpy()      # (B,S)
+    S = prec.shape[1]
+    lengths = (seqs != vocab.pad_id).sum(-1).clamp(min=1).float()
+    norm_scores = (scores / lengths).detach().cpu().numpy()
+    raw_scores = scores.detach().cpu().numpy()
+
+    results = []
+    for b in range(B):
+        cands = []
+        for k in range(beam):
+            toks = _seq_tokens(seqs[b, k].tolist(), vocab)
+            comp = parse_tokens(toks)
+            ll = float(norm_scores[b, k])
+            best_ppm, mass_ok = float("nan"), False
+            usable = (mass_model is not None and comp.ok and comp.lipid_class
+                      and comp.total_c is not None)
+            if usable:
+                for s in range(S):
+                    if not present[b, s] or not np.isfinite(prec[b, s]):
+                        continue
+                    a = adduct_legend[int(add[b, s])] if adduct_legend else None
+                    p = _implied_ppm(mass_model, comp, a, prec[b, s])
+                    if p is not None and (not np.isfinite(best_ppm) or abs(p) < abs(best_ppm)):
+                        best_ppm = p
+                mass_ok = np.isfinite(best_ppm) and abs(best_ppm) <= tol
+            rerank = ll - (pen if (dcfg.get("mass_rerank") and np.isfinite(best_ppm)
+                                   and not mass_ok) else 0.0)
+            cands.append({"tokens": toks, "comp": comp, "logprob_norm": ll,
+                          "logprob": float(raw_scores[b, k]), "ppm": best_ppm,
+                          "mass_ok": mass_ok, "adduct": None,
+                          "adduct_prob": float("nan"), "rerank": rerank})
+        cands.sort(key=lambda c: c["rerank"], reverse=True)
+        best = cands[0]
+        best["beam_gap"] = float(top2_gap[b]) if beam > 1 else 0.0
+        best["n_peaks"] = int((~batch["peak_mask"][b]).sum())
+        best["adduct_id"] = int(add[b, 0])
+        best["candidates"] = cands
+        results.append(best)
+    return results
 
 
 def decode_batch(model, batch, vocab, masks, cfg, mass_model, adduct_legend,

@@ -92,6 +92,11 @@ class SpectrumEncoder(nn.Module):
         self.prec_token = nn.Parameter(torch.zeros(d))
         self.ce_token = nn.Parameter(torch.zeros(d))
         self.rt_token = nn.Parameter(torch.zeros(d))
+        # Phase B: per-slot embedding added to a slot's peaks so co-attending pos/neg
+        # spectra are distinguishable. Zero-init => a single slot is identical to the
+        # flat single-mode path (regression guard).
+        self.n_slots = cfg.get("n_slots", 2)
+        self.slot_emb = nn.Parameter(torch.zeros(self.n_slots, d))
 
         self.layers = nn.ModuleList([
             EncoderLayer(d, cfg["n_heads"], cfg["ffn_mult"], cfg["dropout"])
@@ -121,6 +126,8 @@ class SpectrumEncoder(nn.Module):
         return torch.stack([prec_emb, ce_emb, rt_emb], dim=1)  # (B, 3, d)
 
     def forward(self, batch):
+        if batch["mz"].dim() == 3:
+            return self._forward_slots(batch)
         mz, intensity, peak_mask = batch["mz"], batch["intensity"], batch["peak_mask"]
         B = mz.shape[0]
         peaks = self._embed_peaks(mz, intensity)             # (B, P, d)
@@ -136,6 +143,39 @@ class SpectrumEncoder(nn.Module):
             mz_full = torch.cat([torch.zeros(B, self.N_COND, device=mz.device), mz], dim=1)
             rope = build_rope_cache(mz_full, self.d // self.layers[0].attn.h)
 
+        for layer in self.layers:
+            x = layer(x, add_mask, rope)
+        x = self.norm(x)
+        return x, key_pad
+
+    def _forward_slots(self, batch):
+        """Phase B: concat per-slot [cond(N_COND) + slot-tagged peaks] into one memory
+        so the slots co-attend. Layout per slot: N_COND cond tokens then P peaks.
+        ``slot_present[B,S]`` marks real slots; absent slots are fully masked."""
+        mz, intensity = batch["mz"], batch["intensity"]      # (B, S, P)
+        peak_mask, present = batch["peak_mask"], batch["slot_present"]
+        B, S, P = mz.shape
+        blocks, pads, mzs = [], [], []
+        for s in range(S):
+            sub = {"precursor_mz": batch["precursor_mz"][:, s],
+                   "adduct": batch["adduct"][:, s],
+                   "adduct_in": batch.get("adduct_in", batch["adduct"])[:, s],
+                   "polarity": batch["polarity"][:, s],
+                   "ce": batch["ce"][:, s], "rt": batch["rt"][:, s]}
+            cond = self._cond_tokens(sub)                                  # (B, N_COND, d)
+            pk = self._embed_peaks(mz[:, s], intensity[:, s]) + self.slot_emb[s]  # (B, P, d)
+            blocks.append(torch.cat([cond, pk], dim=1))                    # (B, N_COND+P, d)
+            absent = ~present[:, s][:, None]                               # (B,1)
+            cond_pad = absent.expand(B, self.N_COND)
+            pads.append(torch.cat([cond_pad, peak_mask[:, s]], dim=1))     # (B, N_COND+P)
+            if self.mz_encoding == "rope":
+                mzs.append(torch.cat([torch.zeros(B, self.N_COND, device=mz.device),
+                                      mz[:, s]], dim=1))
+        x = torch.cat(blocks, dim=1)                                       # (B, S*(N_COND+P), d)
+        key_pad = torch.cat(pads, dim=1)
+        add_mask = _additive_mask(key_pad)
+        rope = build_rope_cache(torch.cat(mzs, dim=1), self.d // self.layers[0].attn.h) \
+            if self.mz_encoding == "rope" else None
         for layer in self.layers:
             x = layer(x, add_mask, rope)
         x = self.norm(x)

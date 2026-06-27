@@ -189,20 +189,36 @@ def signature_key(lipid_class: str, modifier: Optional[str], n_chains: int) -> s
 
 @dataclass
 class CompositionMassModel:
-    """Predicts neutral mass / precursor m/z from a token-level composition."""
+    """Predicts neutral mass / precursor m/z from a token-level composition.
+
+    Two backends:
+    * **exact** (preferred): a per-signature headgroup mass table built from the raw
+      `formula` field (``class_exact_mass.json``). neutral mass =
+      ``headgroup_mass + C*CH2 - DB*H2 + Ox*OXY`` — chemically exact for trusted
+      signatures (acyl-chain classes). Untrusted/unknown signatures return ``None``
+      so decode SKIPS the mass prior instead of applying a wrong one.
+    * **OLS** (fallback when no exact table): the legacy data-fit linear model.
+    """
 
     global_coef: np.ndarray
     class_coef: dict[str, np.ndarray]
     sig_coef: dict[str, np.ndarray]
+    exact_sig: dict[str, float] | None = None   # "class|mod|ne|npl" -> headgroup mass (trusted only)
 
     @classmethod
-    def load(cls, path: str | Path) -> "CompositionMassModel":
+    def load(cls, path: str | Path, exact_path: str | Path | None = None) -> "CompositionMassModel":
         d = json.loads(Path(path).read_text(encoding="utf-8"))
+        exact_sig = None
+        if exact_path is not None and Path(exact_path).exists():
+            ex = json.loads(Path(exact_path).read_text(encoding="utf-8"))
+            exact_sig = {k: float(v["headgroup_mass"])
+                         for k, v in ex.get("signatures", {}).items() if v.get("trusted")}
         return cls(
             global_coef=np.asarray(d["global"], dtype=np.float64),
             class_coef={k: np.asarray(v, dtype=np.float64) for k, v in d["classes"].items()},
             sig_coef={k: np.asarray(v, dtype=np.float64)
                       for k, v in d.get("signatures", {}).items()},
+            exact_sig=exact_sig,
         )
 
     def _coef(self, lipid_class: str, modifier: Optional[str], n_chains: int) -> np.ndarray:
@@ -215,7 +231,15 @@ class CompositionMassModel:
 
     def neutral_mass(self, lipid_class: str, total_c: int, total_db: int, total_ox: int,
                      modifier: Optional[str] = None, n_chains: int = 0,
-                     n_ether: int = 0, n_plasm: int = 0) -> float:
+                     n_ether: int = 0, n_plasm: int = 0) -> Optional[float]:
+        if self.exact_sig is not None:
+            # exact backend: headgroup + chain increments; None when the signature is
+            # not a trusted exact one (decode then skips the mass prior).
+            sig = f"{lipid_class}|{modifier or ''}|{n_ether}|{n_plasm}"
+            base = self.exact_sig.get(sig)
+            if base is None:
+                return None
+            return float(base + total_c * CH2 - total_db * H2 + total_ox * OXY)
         coef = self._coef(lipid_class, modifier, n_chains)
         feat = composition_features(lipid_class, total_c, total_db, total_ox, n_ether, n_plasm)
         return float(feat @ coef)
@@ -225,4 +249,7 @@ class CompositionMassModel:
                      n_ether: int = 0, n_plasm: int = 0) -> Optional[float]:
         mass = self.neutral_mass(lipid_class, total_c, total_db, total_ox,
                                  modifier, n_chains, n_ether, n_plasm)
+        if mass is None:
+            return None
         return precursor_mz_from_neutral(mass, adduct)
+

@@ -46,12 +46,32 @@ class LipNovo(nn.Module):
     def forward(self, batch):
         mem, mem_add_mask = self.encode(batch)
         logits = self.decoder(batch["dec_in"], mem, mem_add_mask)
+        if batch["mz"].dim() == 3:                      # Phase B slotted (B,S,P)
+            return self._heads_slotted(batch, mem, mem_add_mask, logits)
         mass_pred = None
         if self.mass_head is not None:
             mass_pred = self.mass_head(mem[:, 0]).squeeze(-1)  # precursor token
         adduct_logits = None
         if self.adduct_head is not None:
             adduct_logits = self.adduct_head(mem[:, 0])
+        return {"logits": logits, "mass_pred": mass_pred,
+                "adduct_logits": adduct_logits, "memory": mem,
+                "mem_add_mask": mem_add_mask}
+
+    def _heads_slotted(self, batch, mem, mem_add_mask, logits):
+        """Slotted layout: slot s's precursor token sits at s*(N_COND+P).
+        Mass (shared) = head on MEAN present precursor token; adduct = per-slot."""
+        S, P = batch["mz"].shape[1], batch["mz"].shape[2]
+        nc = self.encoder.N_COND
+        prec = torch.stack([mem[:, s * (nc + P)] for s in range(S)], dim=1)  # (B,S,d)
+        present = batch["slot_present"].to(prec.dtype)                       # (B,S)
+        mass_pred = None
+        if self.mass_head is not None:
+            mean_prec = (prec * present[..., None]).sum(1) / present.sum(1, keepdim=True).clamp_min(1.0)
+            mass_pred = self.mass_head(mean_prec).squeeze(-1)               # (B,)
+        adduct_logits = None
+        if self.adduct_head is not None:
+            adduct_logits = self.adduct_head(prec)                          # (B,S,A)
         return {"logits": logits, "mass_pred": mass_pred,
                 "adduct_logits": adduct_logits, "memory": mem,
                 "mem_add_mask": mem_add_mask}
