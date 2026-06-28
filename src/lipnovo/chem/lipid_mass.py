@@ -91,6 +91,16 @@ def precursor_mz_from_neutral(neutral_mass: float, adduct: str) -> Optional[floa
     return (neutral_mass * mult + shift - charge * ELECTRON_MASS) / abs(charge)
 
 
+def neutral_mass_from_precursor(precursor_mz: float, adduct: str) -> Optional[float]:
+    """Invert :func:`precursor_mz_from_neutral`: the neutral mass implied by an
+    observed precursor m/z under a canonical adduct (used by A1 to constrain SUM)."""
+    spec = ADDUCTS.get(adduct)
+    if spec is None:
+        return None
+    charge, mult, shift = spec
+    return (precursor_mz * abs(charge) - shift + charge * ELECTRON_MASS) / mult
+
+
 def ppm_error(observed: float, theoretical: float) -> float:
     return (observed - theoretical) / theoretical * 1.0e6
 
@@ -204,21 +214,35 @@ class CompositionMassModel:
     class_coef: dict[str, np.ndarray]
     sig_coef: dict[str, np.ndarray]
     exact_sig: dict[str, float] | None = None   # "class|mod|ne|npl" -> headgroup mass (trusted only)
+    cand_sig: dict[str, list[float]] | None = None  # sig -> candidate headgroup masses (ambiguous-aware)
 
     @classmethod
     def load(cls, path: str | Path, exact_path: str | Path | None = None) -> "CompositionMassModel":
         d = json.loads(Path(path).read_text(encoding="utf-8"))
         exact_sig = None
+        cand_sig = None
         if exact_path is not None and Path(exact_path).exists():
             ex = json.loads(Path(exact_path).read_text(encoding="utf-8"))
+            sigs = ex.get("signatures", {})
             exact_sig = {k: float(v["headgroup_mass"])
-                         for k, v in ex.get("signatures", {}).items() if v.get("trusted")}
+                         for k, v in sigs.items() if v.get("trusted")}
+            # candidate headgroup masses for EVERY signature (trusted -> 1 entry).
+            # Built by 00c v3; older tables without "candidates" fall back to the
+            # single trusted mass so behaviour is unchanged.
+            cand_sig = {}
+            for k, v in sigs.items():
+                cands = v.get("candidates")
+                if cands:
+                    cand_sig[k] = [float(c["mass"]) for c in cands]
+                elif v.get("trusted"):
+                    cand_sig[k] = [float(v["headgroup_mass"])]
         return cls(
             global_coef=np.asarray(d["global"], dtype=np.float64),
             class_coef={k: np.asarray(v, dtype=np.float64) for k, v in d["classes"].items()},
             sig_coef={k: np.asarray(v, dtype=np.float64)
                       for k, v in d.get("signatures", {}).items()},
             exact_sig=exact_sig,
+            cand_sig=cand_sig,
         )
 
     def _coef(self, lipid_class: str, modifier: Optional[str], n_chains: int) -> np.ndarray:
@@ -252,4 +276,46 @@ class CompositionMassModel:
         if mass is None:
             return None
         return precursor_mz_from_neutral(mass, adduct)
+
+    def headgroup_candidates(self, lipid_class: str, modifier: Optional[str],
+                             n_ether: int, n_plasm: int) -> list[float]:
+        """Candidate headgroup masses for a signature (A1/A2).
+
+        Returns several masses for ambiguous signatures (decoration not in tokens),
+        one for a trusted signature, and ``[]`` for an unknown/OLS-only signature
+        (decode then applies no mass prior/constraint). Mirrors the exact backend:
+        when no exact table is loaded this is empty (OLS has no hard candidates).
+        """
+        sig = f"{lipid_class}|{modifier or ''}|{n_ether}|{n_plasm}"
+        if self.cand_sig is not None and sig in self.cand_sig:
+            return self.cand_sig[sig]
+        if self.exact_sig is not None:
+            base = self.exact_sig.get(sig)
+            return [base] if base is not None else []
+        return []
+
+    def neutral_mass_candidates(self, lipid_class: str, total_c: int, total_db: int,
+                                total_ox: int, modifier: Optional[str] = None,
+                                n_chains: int = 0, n_ether: int = 0,
+                                n_plasm: int = 0) -> list[float]:
+        """Candidate neutral masses for a composition = each candidate headgroup
+        plus the (exact) chain increment ``C*CH2 - DB*H2 + Ox*OXY``."""
+        bases = self.headgroup_candidates(lipid_class, modifier, n_ether, n_plasm)
+        if not bases:
+            return []
+        inc = total_c * CH2 - total_db * H2 + total_ox * OXY
+        return [b + inc for b in bases]
+
+    def precursor_mz_candidates(self, lipid_class: str, total_c: int, total_db: int,
+                                total_ox: int, adduct: str, modifier: Optional[str] = None,
+                                n_chains: int = 0, n_ether: int = 0,
+                                n_plasm: int = 0) -> list[float]:
+        """Candidate precursor m/z values under ``adduct`` (one per candidate headgroup)."""
+        out = []
+        for m in self.neutral_mass_candidates(lipid_class, total_c, total_db, total_ox,
+                                              modifier, n_chains, n_ether, n_plasm):
+            mz = precursor_mz_from_neutral(m, adduct)
+            if mz is not None:
+                out.append(mz)
+        return out
 

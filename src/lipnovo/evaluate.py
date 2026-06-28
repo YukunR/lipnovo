@@ -68,6 +68,8 @@ def run_decode_eval(model, loader, vocab, masks, mass_model, adduct_legend,
             if dump is not None:
                 sp = pred.species_key() == gold.species_key()
                 mol = pred.molecular_key() == gold.molecular_key()
+                cls = (pred.lipid_class is not None
+                       and pred.lipid_class == gold.lipid_class)
                 dump.append({
                     "logprob_norm": res["logprob_norm"], "logprob": res["logprob"],
                     "ppm": res["ppm"], "mass_ok": int(res["mass_ok"]),
@@ -76,6 +78,7 @@ def run_decode_eval(model, loader, vocab, masks, mass_model, adduct_legend,
                     "adduct_prob": res.get("adduct_prob", float("nan")),
                     "polarity": int(batch["polarity"][j]),
                     "n_chains": len(pred.chains),
+                    "class_correct": int(cls),
                     "species_correct": int(sp), "molecular_correct": int(mol),
                     "label_source": group,
                 })

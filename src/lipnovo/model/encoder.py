@@ -81,6 +81,18 @@ class SpectrumEncoder(nn.Module):
         self.mz_proj = nn.Linear(d, d)
         self.int_mlp = nn.Sequential(nn.Linear(2, d), nn.GELU(), nn.Linear(d, d))
 
+        # C1 (v3): per-peak neutral-loss-from-precursor feature. m/z deltas to the
+        # precursor are diagnostic of headgroup losses / fatty-acyl identity. Fourier
+        # of (precursor - peak m/z), projected and ADDED to the peak embedding.
+        # Zero-init projection => identical to the legacy path at warm-start (the
+        # signal is learned during retrain); gated by model.neutral_loss_feats.
+        self.neutral_loss_feats = cfg.get("neutral_loss_feats", False)
+        self.nl_proj = None
+        if self.neutral_loss_feats:
+            self.nl_proj = nn.Linear(d, d)
+            nn.init.zeros_(self.nl_proj.weight)
+            nn.init.zeros_(self.nl_proj.bias)
+
         # conditioning embeddings
         self.adduct_emb = nn.Embedding(n_adducts, d)
         self.polarity_emb = nn.Embedding(n_polarity, d)
@@ -103,10 +115,15 @@ class SpectrumEncoder(nn.Module):
             for _ in range(cfg["enc_layers"])])
         self.norm = nn.LayerNorm(d)
 
-    def _embed_peaks(self, mz, intensity):
+    def _embed_peaks(self, mz, intensity, precursor=None):
         mz_feat = self.mz_proj(self.fourier(mz))
         it_feat = self.int_mlp(torch.stack([intensity, torch.sqrt(intensity.clamp_min(0))], -1))
-        return mz_feat + it_feat
+        out = mz_feat + it_feat
+        if self.nl_proj is not None and precursor is not None:
+            # neutral loss = precursor - peak m/z (per peak)
+            delta = precursor[:, None] - mz                 # (B, P)
+            out = out + self.nl_proj(self.fourier(delta))
+        return out
 
     def _cond_tokens(self, batch):
         prec = batch["precursor_mz"]
@@ -130,7 +147,8 @@ class SpectrumEncoder(nn.Module):
             return self._forward_slots(batch)
         mz, intensity, peak_mask = batch["mz"], batch["intensity"], batch["peak_mask"]
         B = mz.shape[0]
-        peaks = self._embed_peaks(mz, intensity)             # (B, P, d)
+        prec = torch.nan_to_num(batch["precursor_mz"], nan=0.0)
+        peaks = self._embed_peaks(mz, intensity, prec)       # (B, P, d)
         cond = self._cond_tokens(batch)                      # (B, 2, d)
         x = torch.cat([cond, peaks], dim=1)                  # (B, 2+P, d)
 
@@ -163,7 +181,8 @@ class SpectrumEncoder(nn.Module):
                    "polarity": batch["polarity"][:, s],
                    "ce": batch["ce"][:, s], "rt": batch["rt"][:, s]}
             cond = self._cond_tokens(sub)                                  # (B, N_COND, d)
-            pk = self._embed_peaks(mz[:, s], intensity[:, s]) + self.slot_emb[s]  # (B, P, d)
+            prec_s = torch.nan_to_num(batch["precursor_mz"][:, s], nan=0.0)
+            pk = self._embed_peaks(mz[:, s], intensity[:, s], prec_s) + self.slot_emb[s]  # (B, P, d)
             blocks.append(torch.cat([cond, pk], dim=1))                    # (B, N_COND+P, d)
             absent = ~present[:, s][:, None]                               # (B,1)
             cond_pad = absent.expand(B, self.N_COND)

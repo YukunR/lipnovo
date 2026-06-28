@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from ..data.vocab import Vocab
+from ..chem.lipid_mass import CH2, H2, OXY, precursor_mz_from_neutral, ppm_error
 
 
 def load_class_chaincount(cfg: dict) -> dict | None:
@@ -80,6 +81,95 @@ class GrammarMasks:
         """Mask of integer tokens with value <= r."""
         return self.m_int & (self.int_value <= max(r, 0))
 
+    def int_ids_of_values(self, values) -> np.ndarray:
+        """Vocab-bool mask of integer tokens whose value is in ``values`` (a set)."""
+        m = np.zeros(self.V, dtype=bool)
+        if not values:
+            return m
+        arr = np.fromiter(values, dtype=np.int64)
+        return self.m_int & np.isin(self.int_value, arr)
+
+    @property
+    def int_max(self) -> int:
+        """Largest integer value present in the vocabulary."""
+        if not hasattr(self, "_int_max"):
+            vals = self.int_value[self.m_int]
+            self._int_max = int(vals.max()) if vals.size else 0
+        return self._int_max
+
+
+@dataclass
+class MassCtx:
+    """Per-sample mass constraint for A1 (precursor-mass-constrained <SUM> decode).
+
+    Built once per sample (shared by reference across all beams + clones) when an
+    adduct hypothesis is fixed for the decode pass. ``headgroup_lookup`` maps a
+    resolved signature ``(class, modifier, n_ether, n_plasm)`` to candidate
+    headgroup masses (from :meth:`CompositionMassModel.headgroup_candidates`).
+    """
+
+    M: float                       # target neutral mass implied by precursor+adduct
+    prec_mz: float                 # observed precursor m/z
+    adduct: str
+    tol: float                     # ppm tolerance (decode.mass_ppm_tol)
+    headgroup_lookup: object       # callable(cls, mod, ne, npl) -> list[float]
+    db_max: int = 12               # search caps for double-bonds / oxygens
+    ox_max: int = 15
+
+
+def _build_feasible(masks: "GrammarMasks", mc: MassCtx, lipid_class, modifier,
+                    n_chains_cap: int):
+    """Enumerate (C,DB,Ox) integer triples whose implied precursor m/z is within
+    tolerance, over the candidate headgroups and (n_ether,n_plasm) hypotheses.
+
+    Returns ``None`` when there are no candidate headgroups (signature untrusted/
+    unknown -> no constraint). Otherwise returns the projection dict consumed by
+    :meth:`GrammarState.allowed` at the SUM stages.
+    """
+    nmax = n_chains_cap if n_chains_cap < GrammarMasks.BIG else 4
+    bases: list[float] = []
+    seen = set()
+    for ne in range(0, nmax + 1):
+        for npl in range(0, nmax + 1 - ne):
+            for h in mc.headgroup_lookup(lipid_class, modifier, ne, npl):
+                key = round(h, 4)
+                if key not in seen:
+                    seen.add(key); bases.append(h)
+    if not bases:
+        return None
+
+    int_max = masks.int_max
+    db_cap = min(mc.db_max, int_max)
+    ox_cap = min(mc.ox_max, int_max)
+    feasible: set[tuple[int, int, int]] = set()
+    for h in bases:
+        r0 = mc.M - h
+        for db in range(0, db_cap + 1):
+            for ox in range(0, ox_cap + 1):
+                need = r0 + db * H2 - ox * OXY        # = C * CH2
+                if need < -1e-6:
+                    continue
+                c = int(round(need / CH2))
+                if c < 0 or c > int_max:
+                    continue
+                mz = precursor_mz_from_neutral(h + c * CH2 - db * H2 + ox * OXY, mc.adduct)
+                if mz is not None and mz > 0 and abs(ppm_error(mc.prec_mz, mz)) <= mc.tol:
+                    feasible.add((c, db, ox))
+    if not feasible:
+        return None
+
+    c_set = {c for c, _, _ in feasible}
+    db_by_c: dict[int, set] = {}
+    ox_by_cdb: dict[tuple, set] = {}
+    for c, db, ox in feasible:
+        db_by_c.setdefault(c, set()).add(db)
+        ox_by_cdb.setdefault((c, db), set()).add(ox)
+    return {
+        "c_mask": masks.int_ids_of_values(c_set),
+        "db_mask": {c: masks.int_ids_of_values(s) for c, s in db_by_c.items()},
+        "ox_mask": {cd: masks.int_ids_of_values(s) for cd, s in ox_by_cdb.items()},
+    }
+
 
 @dataclass
 class GrammarState:
@@ -97,11 +187,32 @@ class GrammarState:
     cap: int = GrammarMasks.BIG   # per-class max chains (set when class is read)
     finished: bool = False
     enforce_sum: bool = True
+    # A1 mass constraint (None => unconstrained, byte-identical to the legacy path)
+    mass_ctx: "MassCtx | None" = None
+    lipid_class: str | None = None
+    modifier: str | None = None
+    _feasible: object = None       # cached projection dict / {} sentinel / None=not built
 
     def clone(self) -> "GrammarState":
-        return GrammarState(self.masks, self.stage, self.tc, self.tdb, self.tox,
-                            self.rc, self.rdb, self.rox, self.n_chains, self.cap,
-                            self.finished, self.enforce_sum)
+        st = GrammarState(self.masks, self.stage, self.tc, self.tdb, self.tox,
+                          self.rc, self.rdb, self.rox, self.n_chains, self.cap,
+                          self.finished, self.enforce_sum)
+        # share immutable mass context + feasible cache across clones (no recompute)
+        st.mass_ctx = self.mass_ctx
+        st.lipid_class = self.lipid_class
+        st.modifier = self.modifier
+        st._feasible = self._feasible
+        return st
+
+    def _ensure_feasible(self):
+        """Build (once) and return the feasible-(C,DB,Ox) projection, or None when
+        the signature has no candidate headgroups (=> no constraint)."""
+        if self._feasible is not None:
+            return self._feasible or None      # {} sentinel -> None
+        feas = _build_feasible(self.masks, self.mass_ctx, self.lipid_class,
+                               self.modifier, self.cap)
+        self._feasible = feas if feas is not None else {}
+        return feas
 
     def allowed(self) -> np.ndarray:
         m = self.masks
@@ -113,7 +224,21 @@ class GrammarState:
         if s == E_MOD_OR_SUM:
             return m.m_mod | m.m_sum | m.m_eos   # <EOS> here = class-level label
         if s in (E_TC, E_TDB, E_TOX):
-            return m.m_int                      # totals unconstrained
+            if self.mass_ctx is None:
+                return m.m_int                  # legacy path: totals unconstrained
+            feas = self._ensure_feasible()
+            if feas is None:                    # no candidate headgroups -> no constraint
+                return m.m_int
+            if s == E_TC:
+                cm = feas["c_mask"]
+            elif s == E_TDB:
+                cm = feas["db_mask"].get(self.tc)
+            else:
+                cm = feas["ox_mask"].get((self.tc, self.tdb))
+            allow = (m.m_int & cm) if cm is not None else np.zeros(m.V, dtype=bool)
+            if not allow.any():                 # deadlock guard -> fall back unconstrained
+                return m.m_int
+            return allow
         if s == E_CHAIN_OR_EOS:
             allow = np.zeros(m.V, dtype=bool)
             if self.n_chains == 0:
@@ -154,11 +279,14 @@ class GrammarState:
             self.stage = E_CLASS
         elif s == E_CLASS:
             self.cap = int(m.class_cap[tok_id])   # per-class chain-count cap
+            self.lipid_class = m.vocab.tokens[tok_id]   # for A1 signature lookup
             self.stage = E_MOD_OR_SUM
         elif s == E_MOD_OR_SUM:
             # stay until <SUM> is emitted (allows zero-or-more modifier tokens)
             if tok_id == m.vocab.sum_id:
                 self.stage = E_TC
+            elif m.m_mod[tok_id]:
+                self.modifier = m.vocab.tokens[tok_id]   # for A1 signature lookup
         elif s == E_TC:
             self.tc = val; self.stage = E_TDB
         elif s == E_TDB:
@@ -183,5 +311,6 @@ class GrammarState:
             self.rox -= val; self.stage = E_CHAIN_OR_EOS
 
 
-def new_state(masks: GrammarMasks, enforce_sum: bool = True) -> GrammarState:
-    return GrammarState(masks, enforce_sum=enforce_sum)
+def new_state(masks: GrammarMasks, enforce_sum: bool = True,
+              mass_ctx: "MassCtx | None" = None) -> GrammarState:
+    return GrammarState(masks, enforce_sum=enforce_sum, mass_ctx=mass_ctx)

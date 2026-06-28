@@ -89,6 +89,7 @@ decode:
   mass_rerank: true
   mass_ppm_tol: 10.0
   mass_penalty: 2.0
+  mass_constrain_sum: false       # A1: hard-mask <SUM> C/DB/Ox to precursor-mass-consistent values (needs adduct-known or enumerate)
   infer_adduct: true
   adduct_mode: single
   adduct_prior_weight: 1.0

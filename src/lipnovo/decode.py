@@ -14,18 +14,24 @@ import torch
 
 from .data.vocab import Vocab
 from .data.targets import parse_tokens
-from .model.grammar import GrammarMasks, new_state
+from .model.grammar import GrammarMasks, new_state, MassCtx
 from .chem.lipid_mass import (CompositionMassModel, ppm_error, candidate_adducts,
-                              ADDUCTS)
+                              neutral_mass_from_precursor, ADDUCTS)
 
 NEG = -1e9
 EPS = 1e-9
 
 
 @torch.no_grad()
-def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum):
+def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
+               mass_ctx_list=None):
     """Grammar-constrained beam search over a precomputed encoder memory.
-    Returns (seqs, scores, finished, top2_gap). Shared by single-mode and fused decode."""
+    Returns (seqs, scores, finished, top2_gap). Shared by single-mode and fused decode.
+
+    ``mass_ctx_list`` (A1): optional length-B list of per-sample ``MassCtx`` (or
+    None entries) that hard-constrains the <SUM> integers to precursor-mass-
+    consistent values. ``None`` => unconstrained (byte-identical to the legacy path).
+    """
     dcfg = cfg["decode"]
     beam = dcfg["beam_size"]
     max_len = dcfg["max_len"]
@@ -41,7 +47,11 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum)
     scores = torch.full((B, beam), NEG, device=device)
     scores[:, 0] = 0.0
     finished = torch.zeros(B, beam, dtype=torch.bool, device=device)
-    states = [[new_state(masks, enforce_sum) for _ in range(beam)] for _ in range(B)]
+
+    def _mc(b):
+        return mass_ctx_list[b] if mass_ctx_list is not None else None
+    states = [[new_state(masks, enforce_sum, _mc(b)) for _ in range(beam)]
+              for b in range(B)]
     top2_gap = torch.zeros(B, device=device)
 
     allow_np = np.zeros((B * beam, V), dtype=bool)   # reused CPU buffer
@@ -104,13 +114,18 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
                 adduct_legend: list[str] | None = None,
                 device=None, enforce_sum: bool = True,
                 infer_adduct: bool = False,
-                polarity_legend: list[str] | None = None):
+                polarity_legend: list[str] | None = None,
+                fixed_adduct_ids=None):
     """Return a list (length B) of dicts with the top prediction and features.
 
     When ``infer_adduct`` is True the adduct is treated as unknown: for each
     candidate identity we pick the best adduct (consistent with the known
     polarity) by combining the adduct-head prior with precursor-mass consistency.
     Otherwise the adduct in ``batch["adduct"]`` is used (oracle / known adduct).
+
+    ``fixed_adduct_ids`` (A1): when ``decode.mass_constrain_sum`` is on and a single
+    adduct hypothesis is fixed for this pass (adduct-known or enumerate mode), the
+    <SUM> integers are hard-constrained to precursor-mass-consistent values.
     """
     device = device or next(model.parameters()).device
     model.eval()
@@ -121,12 +136,68 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
     if infer_adduct and getattr(model, "adduct_head", None) is not None:
         adduct_probs = torch.softmax(model.adduct_head(mem[:, 0]), dim=-1).cpu().numpy()
 
+    mass_ctx_list = None
+    if cfg["decode"].get("mass_constrain_sum") and mass_model is not None and adduct_legend is not None:
+        # A1 needs a fixed adduct per sample to imply the neutral mass:
+        #  * adduct-known / enumerate -> fixed_adduct_ids supplied by the caller;
+        #  * single (deployable)      -> derive it from the adduct-head prior,
+        #    restricted to the known polarity (1x cost, reuses this encode).
+        aids = fixed_adduct_ids
+        if aids is None and adduct_probs is not None and polarity_legend is not None:
+            aids = _prior_adduct_ids(batch, adduct_probs, adduct_legend, polarity_legend)
+        if aids is not None:
+            mass_ctx_list = _build_mass_ctx(batch, aids, adduct_legend,
+                                            mass_model, cfg["decode"]["mass_ppm_tol"])
+
     seqs, scores, finished, top2_gap = _beam_core(
-        model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum)
+        model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
+        mass_ctx_list=mass_ctx_list)
     return _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
                      mass_model, adduct_legend, device,
                      infer_adduct=infer_adduct, adduct_probs=adduct_probs,
                      polarity_legend=polarity_legend)
+
+
+def _build_mass_ctx(batch, adduct_ids, adduct_legend, mass_model, tol):
+    """Build the per-sample MassCtx list for A1 (None where not applicable)."""
+    prec = batch["precursor_mz"].detach().cpu().numpy()
+    aids = (adduct_ids.detach().cpu().numpy()
+            if hasattr(adduct_ids, "detach") else np.asarray(adduct_ids))
+    out = []
+    for b in range(len(aids)):
+        a = adduct_legend[int(aids[b])]
+        p = float(prec[b])
+        if a not in ADDUCTS or not np.isfinite(p):
+            out.append(None); continue
+        M = neutral_mass_from_precursor(p, a)
+        if M is None or M <= 0:
+            out.append(None); continue
+        out.append(MassCtx(M=M, prec_mz=p, adduct=a, tol=tol,
+                           headgroup_lookup=mass_model.headgroup_candidates))
+    return out
+
+
+def _prior_adduct_ids(batch, adduct_probs, adduct_legend, polarity_legend):
+    """Per-sample adduct id = argmax of the adduct-head prior restricted to the
+    known polarity (deployable single-pass A1). Used only to imply the neutral
+    mass for the SUM constraint; the *reported* adduct is still inferred in
+    finalize (prior + per-candidate mass consistency)."""
+    pol_ids = batch["polarity"].detach().cpu().numpy()
+    legend_index = {a: i for i, a in enumerate(adduct_legend)}
+    out = np.zeros(len(pol_ids), dtype=np.int64)
+    for b in range(len(pol_ids)):
+        polarity = polarity_legend[int(pol_ids[b])]
+        cands = candidate_adducts(polarity, adduct_legend)
+        best_i, best_p = 0, -1.0
+        for a in cands:
+            i = legend_index.get(a)
+            if i is None:
+                continue
+            p = float(adduct_probs[b, i])
+            if p > best_p:
+                best_p, best_i = p, i
+        out[b] = best_i
+    return out
 
 
 def _seq_tokens(ids, vocab):
@@ -142,14 +213,25 @@ def _seq_tokens(ids, vocab):
 
 
 def _implied_ppm(mass_model, comp, adduct, prec_obs):
-    """ppm error of a composition's implied precursor m/z under one adduct."""
-    mz = mass_model.precursor_mz(
+    """Best ppm error over a composition's candidate precursor m/z under one adduct.
+
+    Uses the candidate headgroup set (1 mass for trusted signatures, several for
+    ambiguous ones, none -> returns None so decode skips the mass prior) and keeps
+    the smallest |ppm| — i.e. the composition is mass-consistent if ANY candidate
+    headgroup matches the observed precursor.
+    """
+    mzs = mass_model.precursor_mz_candidates(
         comp.lipid_class, comp.total_c, comp.total_db or 0, comp.total_ox or 0,
         adduct, modifier=comp.modifier, n_chains=len(comp.chains),
         n_ether=comp.n_ether, n_plasm=comp.n_plasm)
-    if mz is None or mz <= 0:
-        return None
-    return ppm_error(float(prec_obs), mz)
+    best = None
+    for mz in mzs:
+        if mz is None or mz <= 0:
+            continue
+        p = ppm_error(float(prec_obs), mz)
+        if best is None or abs(p) < abs(best):
+            best = p
+    return best
 
 
 def _best_adduct(mass_model, comp, candidates, adduct_probs_b, legend_index,
@@ -322,7 +404,8 @@ def decode_batch(model, batch, vocab, masks, cfg, mass_model, adduct_legend,
         _set_adduct_in(batch, true_adduct)
         return beam_search(model, batch, vocab, masks, cfg, mass_model,
                            adduct_legend, device=device, enforce_sum=enforce_sum,
-                           infer_adduct=False, polarity_legend=polarity_legend)
+                           infer_adduct=False, polarity_legend=polarity_legend,
+                           fixed_adduct_ids=true_adduct)
 
     # adduct unknown -> hide it from the encoder
     unk = torch.zeros_like(true_adduct)
@@ -363,7 +446,8 @@ def _enumerate_decode(model, batch, vocab, masks, cfg, mass_model, adduct_legend
         per_adduct[ai] = beam_search(
             model, batch, vocab, masks, cfg, mass_model, adduct_legend,
             device=device, enforce_sum=enforce_sum, infer_adduct=False,
-            polarity_legend=polarity_legend)
+            polarity_legend=polarity_legend,
+            fixed_adduct_ids=torch.full_like(unk, ai))
 
     results = []
     for b in range(B):

@@ -33,9 +33,17 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--split", default="val")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--adduct-known", action="store_true")
+    ap.add_argument("--mass-constrain-sum", dest="mass_constrain_sum", action="store_true")
+    ap.add_argument("--adduct-mode", default=None, choices=["single", "enumerate"])
     args = ap.parse_args()
     cfg = load_config(args.config)
-    print_report(evaluate(cfg, args.ckpt, args.split, args.device))
+    if args.mass_constrain_sum:
+        cfg["decode"]["mass_constrain_sum"] = True
+    if args.adduct_mode is not None:
+        cfg["decode"]["adduct_mode"] = args.adduct_mode
+    print_report(evaluate(cfg, args.ckpt, args.split, args.device,
+                          adduct_known=args.adduct_known))
 
 
 if __name__ == "__main__":

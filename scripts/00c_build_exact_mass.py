@@ -4,25 +4,37 @@ For each record: headgroup_atoms = formula_atoms - chain_atoms, where the chain
 contribution of a composition (total_C, total_DB, total_Ox) is exactly
     C: total_C,  H: 2*total_C - 2*total_DB,  O: total_Ox
 (each chain carbon is CH2; each double bond removes H2; each Ox adds O). The
-residual headgroup must be a valid formula with non-negative integer atom counts,
-and must be CONSTANT across all records sharing a signature (class, modifier,
-n_ether, n_plasm) — the headgroup/backbone is fixed within a signature. We then
-store the exact headgroup monoisotopic mass per signature; decode computes any
-candidate's neutral mass as headgroup_mass + C*CH2 - DB*H2 + Ox*OXY, exactly.
+residual headgroup is the whole molecule minus this idealized acyclic-chain set;
+for a fixed signature (class, modifier, n_ether, n_plasm) it is CONSTANT and we
+store its exact monoisotopic mass. Decode then computes any candidate's neutral
+mass as headgroup_mass + C*CH2 - DB*H2 + Ox*OXY, exactly.
 
-This replaces the data-fit OLS `CompositionMassModel` (which was off by ~3187 ppm
-median on curated/MassSpecGym). Signatures that are inconsistent or yield invalid
-headgroups are marked untrusted (decode falls back to OLS / skips the mass prior).
+NEGATIVE residual element counts are KEPT (v3): ring/backbone-unsaturated classes
+(sterol skeletons -> H-6; Cer|EBDS -> H-1 N1 O2) have a constant *negative-H*
+headgroup that is still chemically exact (a negative count is just a term in
+sum(element_mass * count)). The earlier builder rejected these, dropping sterols
+and EBDS ceramides entirely.
 
-Usage:  python scripts/00c_build_exact_mass.py --config configs/arch-v2-phaseB.yaml
+Some signatures are genuinely AMBIGUOUS at the SUM-token level: the headgroup
+decoration (sterol sulfate, acylcarnitine, hydroxy/oxo on a FA) is not encoded in
+the tokens, so several distinct headgroups share one signature. For those we emit
+a CANDIDATE SET (the distinct residuals observed, by frequency) covering >=`cover`
+of the records; A1's mass-constrained decode and reranking accept any candidate.
+
+This replaces the data-fit OLS `CompositionMassModel` (off by ~3187 ppm median on
+curated/MassSpecGym).
+
+Usage:  python scripts/00c_build_exact_mass.py --config configs/exp-exact.yaml
 Output: <class_mass_path sibling> data_processed/class_exact_mass.json
+Optional supplement (merged if present): data_processed/headgroup_supplement.json
+    {"signatures": {"ST||0|0": ["O3S"]}}  -- extra headgroup formulae per signature
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
-from collections import defaultdict
+from collections import defaultdict, Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,15 +62,33 @@ def parse_formula(formula: str) -> dict[str, int] | None:
     return dict(atoms)
 
 
-def formula_mass(atoms: dict[str, int]) -> float:
+def atoms_mass(atoms: dict[str, int]) -> float:
+    """Monoisotopic mass; counts may be negative (residual headgroups)."""
     return sum(_ISOTOPE_MASS[e] * n for e, n in atoms.items())
 
 
-def formula_str(atoms: dict[str, int]) -> str:
-    # Hill order: C, H, then alphabetical
+def atoms_str(atoms: dict[str, int]) -> str:
+    """Hill-ordered display string; supports negative counts (e.g. 'H-6')."""
     order = (["C", "H"] if "C" in atoms else []) + sorted(
         e for e in atoms if e not in ("C", "H"))
-    return "".join(f"{e}{atoms[e] if atoms[e] != 1 else ''}" for e in order if atoms.get(e))
+    return "".join(f"{e}{atoms[e] if atoms[e] != 1 else ''}"
+                   for e in order if atoms.get(e)) or "(none)"
+
+
+def residual_head(c, atoms: dict[str, int]) -> dict[str, int]:
+    """formula atoms - idealized chain atoms; negative counts kept."""
+    chain = {"C": c.total_c,
+             "H": 2 * c.total_c - 2 * (c.total_db or 0),
+             "O": c.total_ox or 0}
+    head = dict(atoms)
+    for e, k in chain.items():
+        head[e] = head.get(e, 0) - k
+    return {e: n for e, n in head.items() if n != 0}
+
+
+def res_key(head: dict[str, int]) -> tuple:
+    """Hashable canonical key for a residual headgroup (order-free)."""
+    return tuple(sorted(head.items()))
 
 
 def sig_key(c) -> str:
@@ -67,16 +97,26 @@ def sig_key(c) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="configs/arch-v2-phaseB.yaml")
+    ap.add_argument("--config", default="configs/exp-exact.yaml")
+    ap.add_argument("--trust", type=float, default=0.98,
+                    help="dominant-residual fraction to mark a signature trusted-single")
+    ap.add_argument("--cover", type=float, default=0.97,
+                    help="cumulative fraction the candidate set must cover")
+    ap.add_argument("--cand-floor", type=float, default=0.02,
+                    help="drop candidate decorations rarer than this fraction (noise tail)")
+    ap.add_argument("--max-cands", type=int, default=8,
+                    help="cap the candidate set size (keeps the constraint tight)")
     args = ap.parse_args()
     cfg = load_config(args.config)
     curated = Path(cfg["data"]["curated_dir"])
     out_path = Path(cfg["data"]["class_mass_path"]).parent / "class_exact_mass.json"
+    supp_path = out_path.parent / "headgroup_supplement.json"
 
-    # signature -> {headgroup_formula_str: count}
-    sig_heads: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    # signature -> Counter(res_key) ; res_key -> dict(atoms) for display/mass
+    sig_heads: dict[str, Counter] = defaultdict(Counter)
+    key_atoms: dict[tuple, dict[str, int]] = {}
     sig_class: dict[str, str] = {}
-    n_rec = n_bad_formula = n_neg = 0
+    n_rec = n_bad_formula = 0
 
     for split in ("train", "val", "test"):
         fp = curated / f"{split}.jsonl"
@@ -98,57 +138,91 @@ def main() -> None:
                 if atoms is None:
                     n_bad_formula += 1
                     continue
-                chain = {"C": c.total_c,
-                         "H": 2 * c.total_c - 2 * (c.total_db or 0),
-                         "O": c.total_ox or 0}
-                head = dict(atoms)
-                ok = True
-                for e, k in chain.items():
-                    head[e] = head.get(e, 0) - k
-                    if head[e] < 0:
-                        ok = False
-                head = {e: n for e, n in head.items() if n != 0}
-                if not ok:
-                    n_neg += 1
-                    continue
-                k = sig_key(c)
-                sig_heads[k][formula_str(head)] += 1
-                sig_class[k] = c.lipid_class
+                head = residual_head(c, atoms)
+                k = res_key(head)
+                key_atoms.setdefault(k, head)
+                kk = sig_key(c)
+                sig_heads[kk][k] += 1
+                sig_class[kk] = c.lipid_class
 
-    # Resolve each signature: trusted if a single headgroup dominates (>=99%).
+    # optional user supplement: extra candidate headgroups per signature
+    supplement: dict[str, list[str]] = {}
+    if supp_path.exists():
+        supplement = (json.loads(supp_path.read_text(encoding="utf-8"))
+                      .get("signatures", {}))
+
+    # Resolve each signature.
     signatures = {}
-    class_best: dict[str, tuple[int, str]] = {}   # class -> (count, head_str)
-    n_trusted = n_untrusted = 0
-    for k, heads in sig_heads.items():
+    class_best: dict[str, tuple[int, dict]] = {}   # class -> (count, head atoms)
+    n_trusted = n_ambiguous = 0
+    for kk, heads in sig_heads.items():
         total = sum(heads.values())
-        best_head, best_n = max(heads.items(), key=lambda x: x[1])
-        trusted = best_n / total >= 0.98 and len(parse_formula(best_head) or {}) > 0
-        mass = formula_mass(parse_formula(best_head))
-        signatures[k] = {"headgroup_formula": best_head, "headgroup_mass": mass,
-                         "n": total, "purity": best_n / total, "trusted": bool(trusted),
-                         "variants": len(heads)}
-        n_trusted += trusted; n_untrusted += not trusted
-        cl = sig_class[k]
-        if trusted and best_n > class_best.get(cl, (0, ""))[0]:
-            class_best[cl] = (best_n, best_head)
+        ranked = heads.most_common()
+        best_key, best_n = ranked[0]
+        purity = best_n / total
+        trusted = purity >= args.trust
 
-    classes = {cl: {"headgroup_formula": h, "headgroup_mass": formula_mass(parse_formula(h))}
-               for cl, (n, h) in class_best.items()}
+        # candidate set: top residuals (>= cand_floor, deduped by mass, top-K)
+        # until cumulative coverage >= cover. Drops the long noise tail (e.g. FA's
+        # 128 variants incl. mislabeled CoA/halogens) so the constraint stays tight.
+        cands = []
+        seen_mass = set()
+        cum = 0.0
+        for k, n in ranked:
+            frac = n / total
+            atoms = key_atoms[k]
+            mass = atoms_mass(atoms)
+            mkey = round(mass, 4)
+            if mkey in seen_mass:        # dedup formulae that collide on mass
+                continue
+            if cands and frac < args.cand_floor:
+                break                    # past the meaningful decorations
+            seen_mass.add(mkey)
+            cands.append({"formula": atoms_str(atoms), "mass": mass, "frac": frac})
+            cum += frac
+            if cum >= args.cover or len(cands) >= args.max_cands:
+                break
+        cover_got = cum
+        # merge user-supplied extra decorations (frac 0.0 = not data-observed)
+        seen = {c["formula"] for c in cands}
+        for f in supplement.get(kk, []):
+            a = parse_formula(f)
+            if a is not None and atoms_str(a) not in seen:
+                cands.append({"formula": atoms_str(a), "mass": atoms_mass(a), "frac": 0.0})
 
-    out = {"signatures": signatures, "classes": classes}
+        best_atoms = key_atoms[best_key]
+        signatures[kk] = {
+            "headgroup_formula": atoms_str(best_atoms),
+            "headgroup_mass": atoms_mass(best_atoms),
+            "n": total, "purity": purity, "trusted": bool(trusted),
+            "variants": len(heads), "cover": cover_got, "candidates": cands,
+        }
+        n_trusted += trusted
+        n_ambiguous += not trusted
+        cl = sig_class[kk]
+        if trusted and best_n > class_best.get(cl, (0, None))[0]:
+            class_best[cl] = (best_n, best_atoms)
+
+    classes = {cl: {"headgroup_formula": atoms_str(a), "headgroup_mass": atoms_mass(a)}
+               for cl, (n, a) in class_best.items()}
+
+    out = {"signatures": signatures, "classes": classes,
+           "trust": args.trust, "cover": args.cover}
     out_path.write_text(json.dumps(out, indent=0), encoding="utf-8")
 
-    print(f"records scanned={n_rec} bad_formula={n_bad_formula} neg_residual={n_neg}")
-    print(f"signatures: total={len(signatures)} trusted={n_trusted} untrusted={n_untrusted}")
+    print(f"records scanned={n_rec} bad_formula={n_bad_formula}")
+    print(f"signatures: total={len(signatures)} trusted={n_trusted} ambiguous={n_ambiguous}")
     print(f"class-level fallbacks: {len(classes)}")
     print(f"wrote {out_path}")
-    # show the untrusted ones (the genuinely ambiguous classes)
-    bad = sorted([(v["n"], k, v["purity"], v["variants"]) for k, v in signatures.items()
-                  if not v["trusted"]], reverse=True)
+    # show the ambiguous ones (candidate sets the user may want to review)
+    bad = sorted([(v["n"], k, v["purity"], v["variants"], v["candidates"])
+                  for k, v in signatures.items() if not v["trusted"]], reverse=True)
     if bad:
-        print("UNTRUSTED signatures (n, sig, purity, #variants):")
-        for n, k, pur, var in bad[:15]:
-            print(f"  {n:6d}  {k:30s} purity={pur:.2f} variants={var}")
+        print("AMBIGUOUS signatures (n, sig, purity, cover, #variants -> candidate set):")
+        for n, k, pur, var, cands in bad[:20]:
+            cov = signatures[k]["cover"]
+            cs = " ".join(f"{c['formula']}:{c['frac']:.0%}" for c in cands)
+            print(f"  {n:6d}  {k:26s} pur={pur:.2f} cov={cov:.2f} var={var:3d}  {cs}")
 
 
 if __name__ == "__main__":
