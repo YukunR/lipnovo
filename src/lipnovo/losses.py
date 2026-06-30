@@ -26,7 +26,8 @@ class LipNovoLoss(nn.Module):
     def __init__(self, pad_id: int, int_value: torch.Tensor, cfg_loss: dict,
                  label_smoothing: float = 0.1,
                  class_token_mask: torch.Tensor | None = None,
-                 class_freq_weight: torch.Tensor | None = None) -> None:
+                 class_freq_weight: torch.Tensor | None = None,
+                 car_idx: int | None = None, fa_idx: int | None = None) -> None:
         super().__init__()
         self.pad_id = pad_id
         self.register_buffer("int_value", int_value.float(), persistent=False)
@@ -73,6 +74,16 @@ class LipNovoLoss(nn.Module):
                                  class_freq_weight.float(), persistent=False)
         else:
             self.class_freq_weight = None
+        # 2a: upweight EXPERIMENTAL rows in the class-head CE (domain-gap fix). Reuses
+        # self.exp_weight + the is_exp mask. 1.0 => plain mean (control).
+        self.class_exp_weight = float(cfg_loss.get("class_head_exp_weight",
+                                                   cfg_loss.get("experimental_weight", 1.0)))
+        # 2c: CAR-vs-FA pairwise hinge on the head logits — push logit[CAR]-logit[FA]
+        # past +margin on CAR rows and past -margin on FA rows. Off (weight 0) => control.
+        self.car_fa_margin_w = float(cfg_loss.get("car_fa_margin_weight", 0.0))
+        self.car_fa_margin = float(cfg_loss.get("car_fa_margin", 2.0))
+        self.car_idx = car_idx
+        self.fa_idx = fa_idx
 
     def _sum_penalty(self, logits, roles):
         """Squared imbalance between expected chain sums and expected totals."""
@@ -164,18 +175,39 @@ class LipNovoLoss(nn.Module):
         # Discriminative class-prior head: CE on the full-spectrum class classifier.
         class_loss = logits.new_zeros(())
         class_acc = logits.new_zeros(())
+        margin_loss = logits.new_zeros(())
         cl = out.get("class_logits")
         if cl is not None and self.w_class_head > 0:
             ctgt = batch["class_id"]                          # (B,) legend idx
             weight = self.class_freq_weight if self.class_balanced else None
-            class_loss = F.cross_entropy(cl, ctgt, weight=weight)
+            ce_c = F.cross_entropy(cl, ctgt, weight=weight, reduction="none")  # (B,)
+            # 2a: experimental upweight on the class CE (is_exp = not unknown/in_silico)
+            if self.class_exp_weight != 1.0 and "label_source" in batch:
+                ls = batch["label_source"]
+                is_exp = (ls != 0) & (ls != 2)
+                wc = torch.where(is_exp, torch.full_like(ce_c, self.class_exp_weight),
+                                 torch.ones_like(ce_c))
+                class_loss = (ce_c * wc).sum() / wc.sum().clamp_min(1.0)
+            else:
+                class_loss = ce_c.mean()
             with torch.no_grad():
                 class_acc = (cl.argmax(-1) == ctgt).float().mean()
+            # 2c: CAR-vs-FA pairwise hinge on the head logits
+            if self.car_fa_margin_w > 0 and self.car_idx is not None and self.fa_idx is not None:
+                diff = cl[:, self.car_idx] - cl[:, self.fa_idx]     # (B,)
+                is_car = (ctgt == self.car_idx).float()
+                is_fa = (ctgt == self.fa_idx).float()
+                m = self.car_fa_margin
+                hinge = (torch.clamp(m - diff, min=0.0) * is_car      # CAR: diff >= +m
+                         + torch.clamp(m + diff, min=0.0) * is_fa)    # FA:  diff <= -m
+                denom = (is_car + is_fa).sum().clamp_min(1.0)
+                margin_loss = hinge.sum() / denom
             w_class = self.w_class_head * min(step / self.class_head_ramp, 1.0)
-            total = total + w_class * class_loss
+            total = total + w_class * class_loss + self.car_fa_margin_w * margin_loss
 
         return {"loss": total, "ce": ce.detach(), "mass": mass.detach(),
                 "sum": sum_pen.detach(), "adduct": adduct.detach(),
                 "adduct_acc": adduct_acc.detach(), "w_sum": torch.tensor(w_sum),
                 "class_head": class_loss.detach(),
-                "class_head_acc": class_acc.detach()}
+                "class_head_acc": class_acc.detach(),
+                "car_fa_margin": margin_loss.detach()}

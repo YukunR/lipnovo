@@ -68,6 +68,10 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
     # a sample's beams). Fallback-safe: never prunes the whole class set.
     class_prune = bool(dcfg.get("mass_constrain_class"))
     feas_cache: dict = {}
+    # class-diverse beam (keep >=1 beam per class) — prevents a broad high-prob class
+    # subtree (e.g. FA) from evicting a rare class's lone hypothesis (e.g. CAR) during
+    # composition. Off => standard global top-k (byte-identical).
+    class_diverse = bool(dcfg.get("class_diverse_beam"))
 
     allow_np = np.zeros((B * beam, V), dtype=bool)   # reused CPU buffer
 
@@ -113,7 +117,10 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
 
         cand = scores.unsqueeze(-1) + masked_logp                # (B, beam, V)
         flat = cand.view(B, beam * V)
-        top_scores, top_idx = flat.topk(beam, dim=-1)
+        if class_diverse and t >= 1:                             # category step (t==0) uses plain top-k
+            top_scores, top_idx = _class_diverse_topk(flat, seqs, t, beam, V)
+        else:
+            top_scores, top_idx = flat.topk(beam, dim=-1)
         beam_src = top_idx // V
         tok = top_idx % V
 
@@ -205,6 +212,47 @@ def _sample_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_su
             finished.view(B, G))
 
 
+CLASS_TOKEN_POS = 2          # seq layout: [BOS, category, class, ...]
+
+
+def _class_diverse_topk(flat, seqs, t, beam, V):
+    """Keep the best candidate of up to ``beam`` highest-scoring CLASS GROUPS, then fill
+    the remaining slots by global score — so a rare class (e.g. CAR) is not evicted by a
+    broad high-prob class subtree (e.g. FA) during composition. (When active classes
+    exceed ``beam`` not every class can be kept; we keep the best of the top-``beam``
+    groups, then fill by score.)
+
+    Grouping: ``t==1`` (E_CLASS) by the class token being chosen; ``t>=2`` by the parent
+    beam's already-committed class (seq position ``CLASS_TOKEN_POS``). The caller uses
+    plain top-k at ``t==0`` (category) — grouping there is unnecessary.
+
+    Only LEGAL candidates (finite, ``> NEG/2``) can win a slot; illegal (grammar/mass-
+    masked) candidates rank strictly last, so they are chosen only to fill when a row has
+    fewer than ``beam`` legal candidates — identical to plain top-k's fallback. Pure
+    PyTorch (no per-step host sync); stable tie-break by candidate index.
+    """
+    B, N = flat.shape
+    device = flat.device
+    valid = torch.isfinite(flat) & (flat > NEG / 2)
+    s = torch.where(valid, flat, torch.full_like(flat, float("-inf")))
+    if t == 1:                                   # group by the class token being chosen
+        gid = (torch.arange(N, device=device) % V).unsqueeze(0).expand(B, N)
+    else:                                        # t>=2: group by parent's committed class
+        assert seqs.shape[-1] > CLASS_TOKEN_POS
+        committed = seqs[:, :, CLASS_TOKEN_POS]                       # (B, beam)
+        gid = committed.unsqueeze(-1).expand(B, beam, V).reshape(B, N)
+    gid = gid.clamp(0, V - 1).long()
+    gmax = torch.full((B, V), float("-inf"), device=device)
+    gmax.scatter_reduce_(1, gid, s, reduce="amax", include_self=True)
+    is_best = valid & (s >= gmax.gather(1, gid))   # group-best valid candidates
+    # priority key: group-best valid (0) < other valid (LARGE) < invalid (+inf); within a
+    # tier, higher score first; ties broken stably by candidate index (argsort stable).
+    LARGE = 1e12
+    key = torch.where(is_best, torch.zeros_like(s), torch.full_like(s, LARGE)) + (-s)
+    sel = torch.argsort(key, dim=1, stable=True)[:, :beam]
+    return flat.gather(1, sel), sel
+
+
 @torch.no_grad()
 def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
                 mass_model: CompositionMassModel | None = None,
@@ -251,10 +299,45 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
     seqs, scores, finished, top2_gap = _beam_core(
         model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
         mass_ctx_list=mass_ctx_list, class_logp=class_logp)
+    head_logp = _class_head_logp(model, mem, batch, vocab, cfg, device)
     return _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
                      mass_model, adduct_legend, device,
                      infer_adduct=infer_adduct, adduct_probs=adduct_probs,
-                     polarity_legend=polarity_legend)
+                     polarity_legend=polarity_legend, head_logp=head_logp)
+
+
+def _class_head_logp(model, mem, batch, vocab, cfg, device):
+    """(B,V) raw log P(class) from the class head, scattered to class vocab ids (0
+    elsewhere), for the finalize rerank term. None when the term is off / no head.
+
+    If ``decode.class_finalize_ion_gated`` is set, samples WITHOUT a class-diagnostic
+    ion (CAR 85.03/144.11, PC 184.0733; positive-mode) are zeroed out — so the head
+    term only re-ranks spectra that actually carry diagnostic-ion evidence, leaving
+    non-diagnostic spectra at the baseline decode (cuts the library/all regression)."""
+    if float(cfg["decode"].get("class_finalize_weight", 0.0)) == 0.0:
+        return None
+    if getattr(model, "class_head", None) is None or getattr(model, "class_vocab_ids", None) is None:
+        return None
+    cl = model.class_logits_decode(mem, batch).float()
+    lp = torch.log_softmax(cl, dim=-1)
+    out = torch.zeros(mem.shape[0], len(vocab), device=device)
+    out[:, model.class_vocab_ids.to(device)] = lp
+    if cfg["decode"].get("class_finalize_ion_gated"):
+        gate = _diag_ion_gate(batch, (85.03, 144.11, 184.0733), device)   # (B,)
+        out = out * gate[:, None]
+    return out.detach().cpu().numpy()
+
+
+def _diag_ion_gate(batch, centers, device, tol=0.02, floor=0.02):
+    """(B,) 1.0 if a positive-mode peak matches any diagnostic-ion center above a
+    per-spectrum max-normalized intensity floor, else 0.0."""
+    mz, inten, pad, pol = batch["mz"], batch["intensity"], batch["peak_mask"], batch["polarity"]
+    mx = inten.masked_fill(pad, 0.0).amax(1, keepdim=True).clamp_min(1e-9)
+    rel = inten / mx
+    cen = torch.tensor(centers, device=device)[None, None, :]            # (1,1,C)
+    hit = ((mz[:, :, None] - cen).abs() <= tol) & (~pad)[:, :, None] & (rel[:, :, None] >= floor)
+    present = hit.any(2).any(1)                                          # (B,)
+    return (present & (pol == 1)).to(mz.dtype)
 
 
 def _class_prior_logp(model, mem, batch, vocab, cfg, device):
@@ -410,9 +493,11 @@ def _best_adduct(mass_model, comp, candidates, adduct_probs_b, legend_index,
 
 def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
               mass_model, adduct_legend, device,
-              infer_adduct=False, adduct_probs=None, polarity_legend=None):
+              infer_adduct=False, adduct_probs=None, polarity_legend=None,
+              head_logp=None):
     dcfg = cfg["decode"]
     B, beam = scores.shape
+    class_finalize_w = float(dcfg.get("class_finalize_weight", 0.0))
     results = []
     prec_obs = batch["precursor_mz"].detach().cpu().numpy()
     adduct_ids = batch["adduct"].detach().cpu().numpy()
@@ -458,6 +543,13 @@ def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
             rerank = ll_norm
             if dcfg.get("mass_rerank") and np.isfinite(ppm) and not mass_ok:
                 rerank = ll_norm - dcfg["mass_penalty"]
+            # class-head finalize term: add W * logP_head(candidate class) un-amortized,
+            # so the discriminative head (not just the length-diluted ll_norm) drives the
+            # final pick. Gated by decode.class_finalize_weight (0 => unchanged).
+            if head_logp is not None and comp.lipid_class is not None:
+                cid = vocab.stoi.get(comp.lipid_class)
+                if cid is not None:
+                    rerank = rerank + class_finalize_w * float(head_logp[b, cid])
             # A4.1: reward chains witnessed by fragment ions (gated; applicability
             # gate => chainless/non-acyl candidates get None and are unchanged).
             fs = None

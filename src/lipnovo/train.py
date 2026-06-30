@@ -312,7 +312,9 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
     loss_fn = LipNovoLoss(vocab.pad_id, int_value, cfg["loss"],
                           tcfg["label_smoothing"],
                           class_token_mask=class_token_mask,
-                          class_freq_weight=class_freq_weight).to(device)
+                          class_freq_weight=class_freq_weight,
+                          car_idx=(meta["classes"].index("CAR") if "CAR" in meta["classes"] else None),
+                          fa_idx=(meta["classes"].index("FA") if "FA" in meta["classes"] else None)).to(device)
     opt = torch.optim.AdamW(param_groups(model, tcfg["weight_decay"]),
                             lr=tcfg["lr"], betas=(0.9, 0.98))
     # cosine decay to lr_min_ratio over (lr_decay_steps or the effective max_steps,
@@ -381,7 +383,7 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
 
             lv = {k: float(ld[k].detach()) for k in
                   ("loss", "ce", "mass", "sum", "adduct", "adduct_acc",
-                   "class_head", "class_head_acc")}
+                   "class_head", "class_head_acc", "car_fa_margin")}
             rate = (step + 1) * tcfg["batch_size"] / (time.time() - t0)
 
             if step % tcfg["log_every"] == 0:
@@ -389,10 +391,11 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
                       f"mass {lv['mass']:.4f} sum {lv['sum']:.4f} "
                       f"add {lv['adduct']:.3f} (acc {lv['adduct_acc']:.3f}) "
                       f"cls {lv['class_head']:.3f} (acc {lv['class_head_acc']:.3f}) "
+                      f"mgn {lv['car_fa_margin']:.3f} "
                       f"| lr {sched.get_last_lr()[0]:.2e} "
                       f"| {rate:.0f} spec/s")
                 for k in ("loss", "ce", "mass", "sum", "adduct", "adduct_acc",
-                          "class_head", "class_head_acc"):
+                          "class_head", "class_head_acc", "car_fa_margin"):
                     writer.add_scalar(f"train/{k}", lv[k], step)
                 writer.add_scalar("train/lr", sched.get_last_lr()[0], step)
 
