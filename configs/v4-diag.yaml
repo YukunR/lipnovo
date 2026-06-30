@@ -1,0 +1,114 @@
+# LipNovo v4 — D3.2: encoder class-diagnostic-ion fingerprint feature.
+# = v4-combo (Levers A+B) + a zero-init gated DiagIonFingerprint added to the
+# precursor conditioning token. Attacks the CURATED weakness = a CLASS collapse on
+# curated/sp-novel (class ~0.63 vs 0.97 elsewhere -> A1 cascade -> species 0.35-0.42).
+# The mined table (scripts/12_build_diag_ions.py, D3.0 gate PASSED) gives the model
+# ion->class evidence the precursor mass is blind to. Zero-init => warm-start-
+# identical to v4-combo; the feature is learned by supervised CE (class_ce_weight 3x).
+# Warm-start: --init-from runs/v4-combo/best.pt
+# Select OFFLINE on full-val --mass-constrain-sum --seen-breakdown:
+#   success = curated/sp-novel CLASS up with library class not down.
+
+data:
+  curated_dir: "D:/TYX/LipidDatabase/out/2_curated"
+  processed_dir: "D:/TYX/LipNovo/data_processed_pairs"
+  vocab_path: "D:/TYX/LipNovo/data_processed/vocab.json"
+  class_mass_path: "D:/TYX/LipNovo/data_processed/class_mass.json"
+  class_chaincount_path: "D:/TYX/LipNovo/data_processed/class_chaincount.json"
+  class_exact_mass_path: "D:/TYX/LipNovo/data_processed/class_exact_mass.json"   # A2
+  class_diagnostic_ions_path: "D:/TYX/LipNovo/data_processed/class_diagnostic_ions.json"  # D3
+  max_peaks: 128
+  max_tokens: 40
+  pair_spectra: true
+  pair_dropout: 0.1
+
+model:
+  d_model: 256
+  n_heads: 8
+  ffn_mult: 4
+  enc_layers: 6
+  dec_layers: 6
+  max_pos: 64
+  dropout: 0.1
+  mz_encoding: "fourier"
+  fourier_min_wavelength: 0.005
+  fourier_max_wavelength: 4000.0
+  use_isab: false
+  isab_inducing: 32
+  mass_head: false
+  adduct_head: true
+  nl_attn_bias: true        # Lever B ON
+  nl_bias_dim: 32
+  class_diag_feats: true     # D3.2 ON
+  class_diag_tol_da: 0.02    # +/- match tolerance (Da), as in the D3.0 probe
+
+train:
+  batch_size: 128
+  grad_accum: 1
+  lr: 0.00005               # gentle (warm-start from converged v4-combo; only a feature is new)
+  warmup_steps: 1000
+  max_steps: 40000
+  lr_decay: true
+  lr_min_ratio: 0.05
+  weight_decay: 0.00001
+  label_smoothing: 0.1
+  clip_grad: 1.0
+  amp: true
+  adduct_dropout: 0.5
+  polarity_dropout: 0.3
+  init_from: null           # set via --init-from runs/v4-combo/best.pt
+  num_workers: 6
+  log_every: 50
+  val_every: 2000
+  decode_val_every: 8000
+  decode_val_size: 512
+  ckpt_every: 4000
+  keep_periodic: true
+  resume: null
+  seed: 17
+  out_dir: "D:/TYX/LipNovo/runs/v4-diag"
+
+loss:
+  w_ce: 1.0
+  w_mass: 0.0
+  w_sum: 0.05
+  w_adduct: 0.5
+  sum_ramp_steps: 4000
+  w_recon: 0.0
+  experimental_weight: 1.0
+  class_ce_weight: 3.0      # Lever A ON
+  mass_loss: "da"
+  mass_beta_ppm: 3000.0
+  mass_ramp_steps: 4000
+  mass_ppm_clamp: 1000000.0
+
+augment:
+  enabled: true
+  peak_dropout: 0.1
+  min_keep_peaks: 1
+  remove_low_intensity_p: 0.1
+  mz_jitter_ppm: 3.0
+  intensity_jitter: 0.1
+  intensity_logwarp: 0.0
+  noise_peaks_max: 3
+  noise_peak_intensity: 0.05
+
+decode:
+  beam_size: 5
+  max_len: 40
+  mass_rerank: true
+  mass_ppm_tol: 10.0
+  mass_penalty: 2.0
+  mass_constrain_sum: true
+  infer_adduct: true
+  adduct_mode: single
+  adduct_prior_weight: 1.0
+
+confidence:
+  hidden: 128
+  layers: 2
+  dropout: 0.1
+  lr: 0.001
+  epochs: 20
+  batch_size: 256
+  out_dir: "D:/TYX/LipNovo/runs/v4-diag_confidence"

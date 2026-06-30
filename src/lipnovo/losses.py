@@ -24,14 +24,26 @@ class LipNovoLoss(nn.Module):
     """
 
     def __init__(self, pad_id: int, int_value: torch.Tensor, cfg_loss: dict,
-                 label_smoothing: float = 0.1) -> None:
+                 label_smoothing: float = 0.1,
+                 class_token_mask: torch.Tensor | None = None) -> None:
         super().__init__()
         self.pad_id = pad_id
         self.register_buffer("int_value", int_value.float(), persistent=False)
+        # (V,) float mask: 1.0 at category/class ("identity") token ids, else 0.0.
+        # Used to upweight the lipid-class CE (see class_ce_weight). None => no
+        # identity reweighting (plain token-mean).
+        if class_token_mask is None:
+            class_token_mask = torch.zeros_like(int_value)
+        self.register_buffer("class_token_mask", class_token_mask.float(), persistent=False)
         self.w_ce = cfg_loss["w_ce"]
         self.w_mass = cfg_loss["w_mass"]
         self.w_sum = cfg_loss["w_sum"]
         self.w_adduct = cfg_loss.get("w_adduct", 0.0)
+        # Lever A: multiply the CE of category/class tokens by this factor so a
+        # class miss (which A1 multiplies into a wrong carbon count) outweighs the
+        # 9th-integer token. 1.0 == plain token-mean (warm-start-identical).
+        self.class_ce_weight = float(cfg_loss.get("class_ce_weight", 1.0))
+
         # upweight experimental samples (vs idealized in-silico) in the CE; 1.0 =
         # plain token-mean (original behaviour).
         self.exp_weight = float(cfg_loss.get("experimental_weight", 1.0))
@@ -75,6 +87,7 @@ class LipNovoLoss(nn.Module):
             ignore_index=self.pad_id, label_smoothing=self.label_smoothing,
             reduction="none").view(B, L)
         mask = (target != self.pad_id).float()
+        wmask = mask
         # weight each sample's tokens; experimental (not unknown, not in-silico)
         # are upweighted so the ~4% real spectra shape the model. exp_weight==1.0
         # recovers the plain token-mean CE.
@@ -83,9 +96,12 @@ class LipNovoLoss(nn.Module):
             is_exp = (ls != 0) & (ls != 2)                  # see preprocess legend
             w = torch.where(is_exp, torch.full_like(mask[:, 0], self.exp_weight),
                             torch.ones_like(mask[:, 0]))
-            wmask = mask * w[:, None]
-        else:
-            wmask = mask
+            wmask = wmask * w[:, None]
+        # Lever A: upweight category/class ("identity") token positions so the
+        # class CE outweighs an integer token. class_ce_weight==1.0 => unchanged.
+        if self.class_ce_weight != 1.0:
+            posw = 1.0 + (self.class_ce_weight - 1.0) * self.class_token_mask[target]
+            wmask = wmask * posw
         ce = (tok_ce * wmask).sum() / wmask.sum().clamp_min(1.0)
 
         mass = logits.new_zeros(())

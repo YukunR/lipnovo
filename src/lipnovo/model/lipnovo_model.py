@@ -83,4 +83,11 @@ class LipNovo(nn.Module):
 
 def build_model(cfg: dict, vocab_size: int, pad_id: int,
                 n_adducts: int, n_polarity: int) -> LipNovo:
-    return LipNovo(cfg["model"], vocab_size, pad_id, n_adducts, n_polarity)
+    model_cfg = cfg["model"]
+    # D3: inject the mined class-diagnostic-ion table so the encoder's fingerprint
+    # feature can build its buffers. Only when the feature is enabled.
+    if model_cfg.get("class_diag_feats") and "_diag_table" not in model_cfg:
+        from .grammar import load_class_diagnostic_ions
+        tbl = load_class_diagnostic_ions(cfg)
+        model_cfg = {**model_cfg, "_diag_table": (tbl or {}).get("classes", {})}
+    return LipNovo(model_cfg, vocab_size, pad_id, n_adducts, n_polarity)

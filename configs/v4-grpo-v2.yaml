@@ -1,0 +1,122 @@
+# LipNovo v4 — Phase-2 v2: GRPO fine-tune of v4-combo, adduct-protected + damped.
+# vs v4-grpo: the v1 run lost library/mol-SEEN species (0.749->0.641, a ~1:1 trade
+# for mass_ok) while only flat on library/mol-novel and +0.04 on curated/sp-novel.
+# v2 damps the mass-reward over-optimization (lower w_mass + pg_weight, higher KL)
+# and protects the adduct prior that feeds A1 (freeze head + adduct-prior KL).
+# Select OFFLINE on full-val --seen-breakdown (library/mol-seen + library/mol-novel
+# species recovered AND curated/sp-novel held), NOT the 512 decode-val subset.
+
+data:
+  curated_dir: "D:/TYX/LipidDatabase/out/2_curated"
+  processed_dir: "D:/TYX/LipNovo/data_processed_pairs"
+  vocab_path: "D:/TYX/LipNovo/data_processed/vocab.json"
+  class_mass_path: "D:/TYX/LipNovo/data_processed/class_mass.json"
+  class_chaincount_path: "D:/TYX/LipNovo/data_processed/class_chaincount.json"
+  class_exact_mass_path: "D:/TYX/LipNovo/data_processed/class_exact_mass.json"   # A2
+  max_peaks: 128
+  max_tokens: 40
+  pair_spectra: false
+  pair_dropout: 0.1
+
+model:
+  d_model: 256
+  n_heads: 8
+  ffn_mult: 4
+  enc_layers: 6
+  dec_layers: 6
+  max_pos: 64
+  dropout: 0.1
+  mz_encoding: "fourier"
+  fourier_min_wavelength: 0.005
+  fourier_max_wavelength: 4000.0
+  use_isab: false
+  isab_inducing: 32
+  mass_head: false
+  adduct_head: true
+  nl_attn_bias: true        # Lever B ON
+  nl_bias_dim: 32
+
+train:
+  batch_size: 128
+  grad_accum: 1
+  lr: 0.00002               # gentler than v4-base 4e-4 (avoid the warm-restart tax)
+  warmup_steps: 500
+  max_steps: 12000
+  lr_decay: true
+  lr_min_ratio: 0.05
+  weight_decay: 0.00001
+  label_smoothing: 0.1
+  clip_grad: 1.0
+  amp: true
+  adduct_dropout: 0.5
+  polarity_dropout: 0.0
+  init_from: null           # set via --init-from runs/v4-combo/best.pt
+  num_workers: 6
+  log_every: 50
+  val_every: 2000
+  decode_val_every: 2000
+  decode_val_size: 512
+  ckpt_every: 1000          # finer periodic ckpts for offline full-val selection
+  keep_periodic: true
+  resume: null
+  seed: 17
+  out_dir: "D:/TYX/LipNovo/runs/v4-grpo-v2"
+
+loss:
+  w_ce: 1.0
+  w_mass: 0.0
+  w_sum: 0.05
+  w_adduct: 0.5
+  sum_ramp_steps: 4000
+  w_recon: 0.0
+  experimental_weight: 1.0
+  class_ce_weight: 3.0      # Lever A ON
+  mass_loss: "da"
+  mass_beta_ppm: 3000.0
+  mass_ramp_steps: 4000
+  mass_ppm_clamp: 1000000.0
+
+augment:
+  enabled: true
+  peak_dropout: 0.1
+  min_keep_peaks: 1
+  remove_low_intensity_p: 0.1
+  mz_jitter_ppm: 3.0
+  intensity_jitter: 0.1
+  intensity_logwarp: 0.0
+  noise_peaks_max: 3
+  noise_peak_intensity: 0.05
+
+decode:
+  beam_size: 5
+  max_len: 40
+  mass_rerank: true
+  mass_ppm_tol: 10.0
+  mass_penalty: 2.0
+  mass_constrain_sum: true
+  infer_adduct: true
+  adduct_mode: single
+  adduct_prior_weight: 1.0
+
+confidence:
+  hidden: 128
+  layers: 2
+  dropout: 0.1
+  lr: 0.001
+  epochs: 20
+  batch_size: 256
+  out_dir: "D:/TYX/LipNovo/runs/v4-grpo_confidence"
+
+grpo:
+  group: 6                 # rollouts sampled per spectrum (GRPO group)
+  temperature: 1.0
+  w_mass: 0.05             # mass tie-breaker, halved (was 0.1) — damp over-opt
+  tau_ppm: 20.0
+  valid_pen: 0.5
+  var_eps: 0.001           # skip groups with reward std below this
+  mass_ctx_adduct: prior   # prior = deployment-faithful; "true" if reachability low
+  beta: 0.05               # KL-to-reference weight, raised (was 0.01) — anchor harder
+  beta_adduct: 0.5         # adduct-prior KL-to-ref (protects the A1 mass_ctx input)
+  freeze_adduct_head: true # pin the head; encoder still co-trains via adduct CE
+  alpha: 1.0               # CE/supervised anchor weight
+  pg_weight: 0.5           # halved (was 1.0) — let anchors hold the seen subset

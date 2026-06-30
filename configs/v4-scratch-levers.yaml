@@ -1,0 +1,112 @@
+# LipNovo v4 — from-scratch banking run: levers A (class CE) + B (NL attn bias) baked in.
+# Bakes in the v3 decode-only wins as the training/eval default:
+#   A1 = precursor-mass-constrained <SUM> decode (decode.mass_constrain_sum: true)
+#   A2 = candidate-headgroup exact-mass table  (data.class_exact_mass_path)
+#   A3 = drop the redundant learned mass head   (model.mass_head: false, loss.w_mass: 0.0)
+#   C3 = confidence-gated hierarchical reporting (post-training; confidence: block + scripts/08)
+# Phase B pos/neg FUSION kept (pair_spectra). Robustness = exp-exact recipe (polarity_dropout 0.3).
+# C1 (neutral-loss features) intentionally NOT included.
+# Trains FROM SCRATCH (init_from/resume null) for 360k steps with cosine LR.
+# NOTE: converges well before 360k (memory: ~60-80k); keep_periodic + select best by FULL-val
+#   (03_evaluate --mass-constrain-sum), NOT the noisy 512 decode-val subset.
+
+data:
+  curated_dir: "D:/TYX/LipidDatabase/out/2_curated"
+  processed_dir: "D:/TYX/LipNovo/data_processed_pairs"
+  vocab_path: "D:/TYX/LipNovo/data_processed/vocab.json"
+  class_mass_path: "D:/TYX/LipNovo/data_processed/class_mass.json"
+  class_chaincount_path: "D:/TYX/LipNovo/data_processed/class_chaincount.json"
+  class_exact_mass_path: "D:/TYX/LipNovo/data_processed/class_exact_mass.json"   # A2
+  max_peaks: 128
+  max_tokens: 40
+  pair_spectra: true        # Phase B: 2-slot (pos+neg) examples for paired molecules
+  pair_dropout: 0.1
+
+model:
+  d_model: 256
+  n_heads: 8
+  ffn_mult: 4
+  enc_layers: 6
+  dec_layers: 6
+  max_pos: 64
+  dropout: 0.1
+  mz_encoding: "fourier"
+  fourier_min_wavelength: 0.005
+  fourier_max_wavelength: 4000.0
+  use_isab: false
+  isab_inducing: 32
+  mass_head: false          # A3: mass is now deterministic from the sequence (drop the aux head)
+  adduct_head: true
+  nl_attn_bias: true        # Lever B baked in
+  nl_bias_dim: 32
+
+train:
+  batch_size: 128
+  grad_accum: 1
+  lr: 0.0004
+  warmup_steps: 4000
+  max_steps: 360000
+  lr_decay: true
+  lr_min_ratio: 0.05
+  weight_decay: 0.00001
+  label_smoothing: 0.1
+  clip_grad: 1.0
+  amp: true
+  adduct_dropout: 0.5
+  polarity_dropout: 0.3     # robustness: break the polarity->in-silico-clean shortcut (else curated collapses)
+  init_from: null           # FROM SCRATCH
+  num_workers: 6
+  log_every: 50
+  val_every: 2000
+  decode_val_every: 8000
+  decode_val_size: 512
+  ckpt_every: 4000
+  keep_periodic: true       # keep snapshots for full-val checkpoint selection
+  resume: null
+  seed: 17
+  out_dir: "D:/TYX/LipNovo/runs/v4-scratch-levers"
+
+loss:
+  w_ce: 1.0
+  w_mass: 0.0               # A3: mass head dropped
+  w_sum: 0.05
+  w_adduct: 0.5
+  sum_ramp_steps: 4000
+  w_recon: 0.0
+  experimental_weight: 1.0
+  class_ce_weight: 3.0      # Lever A baked in
+  mass_loss: "da"           # inert with mass head off
+  mass_beta_ppm: 3000.0
+  mass_ramp_steps: 4000
+  mass_ppm_clamp: 1000000.0
+
+augment:
+  enabled: true
+  peak_dropout: 0.1
+  min_keep_peaks: 1
+  remove_low_intensity_p: 0.1
+  mz_jitter_ppm: 3.0
+  intensity_jitter: 0.1
+  intensity_logwarp: 0.0
+  noise_peaks_max: 3
+  noise_peak_intensity: 0.05
+
+decode:
+  beam_size: 5
+  max_len: 40
+  mass_rerank: true
+  mass_ppm_tol: 10.0
+  mass_penalty: 2.0
+  mass_constrain_sum: true  # A1: hard-constrain <SUM> by precursor mass (deployment decode)
+  infer_adduct: true
+  adduct_mode: single
+  adduct_prior_weight: 1.0
+
+confidence:
+  hidden: 128
+  layers: 2
+  dropout: 0.1
+  lr: 0.001
+  epochs: 20
+  batch_size: 256
+  out_dir: "D:/TYX/LipNovo/runs/v4-scratch-levers_confidence"

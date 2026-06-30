@@ -3,6 +3,7 @@ TensorBoard + CSV logging, and periodic real beam-decode validation."""
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import math
@@ -252,8 +253,13 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
           f"| device {device} | vocab {len(vocab)}")
 
     int_value = torch.tensor(vocab.int_value, dtype=torch.float32)
+    # Lever A: mark category/class ("identity") token ids for class-CE upweighting.
+    class_token_mask = torch.zeros(len(vocab), dtype=torch.float32)
+    for i in vocab.id_set(vocab.role_category | vocab.role_class):
+        class_token_mask[i] = 1.0
     loss_fn = LipNovoLoss(vocab.pad_id, int_value, cfg["loss"],
-                          tcfg["label_smoothing"]).to(device)
+                          tcfg["label_smoothing"],
+                          class_token_mask=class_token_mask).to(device)
     opt = torch.optim.AdamW(param_groups(model, tcfg["weight_decay"]),
                             lr=tcfg["lr"], betas=(0.9, 0.98))
     # cosine decay to lr_min_ratio over (lr_decay_steps or the effective max_steps,
@@ -378,4 +384,138 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
     save_ckpt(out_dir / "last.pt", model, opt, sched, scaler, step, best_species, cfg, meta)
     writer.close()
     print(f"Done. {step} steps in {(time.time()-t0)/60:.1f} min. "
+          f"Best val species acc {best_species:.4f}.")
+
+
+# --------------------------------------------------------------------------- #
+# GRPO / MRT sequence-level fine-tuning (Phase 2)
+# --------------------------------------------------------------------------- #
+def train_grpo(cfg: dict, max_steps: int | None = None, device: str = "cuda",
+               resume: str | None = None, init_from: str | None = None) -> None:
+    """Fine-tune the Phase-1 policy under the deployed single-mode A1 decode with a
+    grammar+mass-constrained sampling reward (see :mod:`grpo`). Reuses the same
+    loaders/optimizer/checkpointing; the inner update is :func:`grpo.grpo_step`.
+    Requires ``data.pair_spectra: false`` (flat single-mode batches)."""
+    from .grpo import grpo_step
+    tcfg = cfg["train"]
+    gcfg = cfg.get("grpo", {})
+    torch.manual_seed(tcfg["seed"])
+    out_dir = Path(tcfg["out_dir"]); out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device(device if torch.cuda.is_available() else "cpu")
+
+    vocab = Vocab.load(cfg["data"]["vocab_path"])
+    meta = json.loads((Path(cfg["data"]["processed_dir"]) / "train" / "meta.json").read_text())
+    n_adducts, n_polarity = len(meta["adducts"]), len(meta["polarity"])
+    if cfg["data"].get("pair_spectra", False):
+        raise ValueError("GRPO requires data.pair_spectra: false (flat single-mode rollouts)")
+
+    train_loader, val_loader, decode_loader = build_loaders(cfg, vocab)
+    model = build_model(cfg, len(vocab), vocab.pad_id, n_adducts, n_polarity).to(device)
+
+    int_value = torch.tensor(vocab.int_value, dtype=torch.float32)
+    class_token_mask = torch.zeros(len(vocab), dtype=torch.float32)
+    for i in vocab.id_set(vocab.role_category | vocab.role_class):
+        class_token_mask[i] = 1.0
+    loss_fn = LipNovoLoss(vocab.pad_id, int_value, cfg["loss"],
+                          tcfg["label_smoothing"],
+                          class_token_mask=class_token_mask).to(device)
+
+    masks = GrammarMasks(vocab, load_class_chaincount(cfg))
+    mass_model = CompositionMassModel.load(cfg["data"]["class_mass_path"],
+                                           cfg["data"].get("class_exact_mass_path"))
+
+    init_from = init_from or tcfg.get("init_from")
+    if init_from:
+        load_weights_only(init_from, model, device)
+    else:
+        print("[grpo][warn] no init_from: GRPO from a random policy will not learn.")
+
+    # Optionally freeze the adduct head: GRPO encodes with adduct_in=<unk> and the
+    # mass reward is satisfiable by a wrong-adduct/wrong-species pair, which drifts
+    # the head that feeds A1's mass_ctx. Freezing pins the head to the reference
+    # (the encoder still co-trains through it via the adduct CE anchor).
+    if gcfg.get("freeze_adduct_head", False) and getattr(model, "adduct_head", None) is not None:
+        for p in model.adduct_head.parameters():
+            p.requires_grad_(False)
+        print("[grpo] adduct_head frozen (protects the A1 adduct prior)")
+
+    # frozen reference policy = a snapshot of the warm-started weights (for KL)
+    ref_model = copy.deepcopy(model).to(device).eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    opt = torch.optim.AdamW(param_groups(model, tcfg["weight_decay"]),
+                            lr=tcfg["lr"], betas=(0.9, 0.98))
+    eff_max_steps = max_steps or tcfg["max_steps"]
+    decay_total = (tcfg.get("lr_decay_steps") or eff_max_steps) \
+        if tcfg.get("lr_decay", False) else None
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, partial(lr_lambda, warmup=tcfg["warmup_steps"], total_steps=decay_total,
+                     min_ratio=tcfg.get("lr_min_ratio", 0.0)))
+    scaler = torch.amp.GradScaler("cuda", enabled=False)   # GRPO runs in fp32
+
+    print(f"GRPO: {sum(p.numel() for p in model.parameters())/1e6:.1f}M params "
+          f"| device {device} | G={gcfg.get('group', 6)} batch={tcfg['batch_size']} "
+          f"| base={init_from}")
+
+    writer = SummaryWriter(str(out_dir / "tb"))
+    csv_path = out_dir / "metrics.csv"
+    max_steps = max_steps or tcfg["max_steps"]
+    step, best_species = 0, 0.0
+    t0 = time.time()
+    opt.zero_grad(set_to_none=True)
+
+    done = False
+    while not done:
+        for batch in train_loader:
+            batch = to_device(batch, device)
+            total, m = grpo_step(model, ref_model, batch, vocab, masks, cfg, mass_model,
+                                 meta["adducts"], meta["polarity"], loss_fn, device, gcfg, step)
+            total.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg["clip_grad"])
+            opt.step(); opt.zero_grad(set_to_none=True); sched.step()
+
+            if step % tcfg["log_every"] == 0:
+                rate = (step + 1) * tcfg["batch_size"] / (time.time() - t0)
+                print(f"step {step:>6} | loss {m['loss']:.4f} pg {m['pg']:.4f} "
+                      f"kl {m['kl']:.4f} ce {m['ce']:.4f} | R {m['reward']:.3f} "
+                      f"Rbest {m['reward_best']:.3f} mol {m['mol_hit']:.3f} "
+                      f"reach {m['reachable']:.3f} use {m['groups_used']:.3f} "
+                      f"| lr {sched.get_last_lr()[0]:.2e} | {rate:.0f} spec/s")
+                for k, v in m.items():
+                    writer.add_scalar(f"grpo/{k}", v, step)
+                writer.add_scalar("grpo/lr", sched.get_last_lr()[0], step)
+
+            if step > 0 and step % tcfg["decode_val_every"] == 0:
+                dm = decode_val(model, decode_loader, vocab, masks, mass_model,
+                                meta, cfg, device)
+                for k, v in dm.items():
+                    writer.add_scalar(f"valdecode/{k}", v, step)
+                print(f"  [decode] species {dm['species']:.4f} molecular {dm['molecular']:.4f} "
+                      f"class {dm['class']:.4f} seq {dm['seq_exact']:.4f}")
+                row = {"step": step, "lr": sched.get_last_lr()[0],
+                       "train_loss": m["loss"], "train_ce": m["ce"]}
+                row.update({f"decode_{k}": v for k, v in dm.items()})
+                _csv_append(csv_path, row)
+                if dm["species"] > best_species:
+                    best_species = dm["species"]
+                    save_ckpt(out_dir / "best.pt", model, opt, sched, scaler,
+                              step, best_species, cfg, meta)
+                    print(f"  -> new best.pt (species {best_species:.4f})")
+
+            if step > 0 and step % tcfg["ckpt_every"] == 0:
+                save_ckpt(out_dir / "last.pt", model, opt, sched, scaler, step,
+                          best_species, cfg, meta)
+                if tcfg.get("keep_periodic", True):
+                    save_ckpt(out_dir / f"step_{step}.pt", model, opt, sched, scaler,
+                              step, best_species, cfg, meta)
+
+            step += 1
+            if step >= max_steps:
+                done = True
+                break
+
+    save_ckpt(out_dir / "last.pt", model, opt, sched, scaler, step, best_species, cfg, meta)
+    writer.close()
+    print(f"GRPO done. {step} steps in {(time.time()-t0)/60:.1f} min. "
           f"Best val species acc {best_species:.4f}.")

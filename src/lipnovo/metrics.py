@@ -33,16 +33,36 @@ class MetricAccumulator:
 
     def add(self, pred: Composition, gold: Composition, pred_toks, gold_toks,
             group: str = "all", mass_ok: bool | None = None,
-            adduct_ok: bool | None = None) -> None:
-        for g in ("all", group):
+            adduct_ok: bool | None = None, extra_groups: list[str] | None = None) -> None:
+        cm = class_match(pred, gold)
+        sp = species_match(pred, gold)
+        mol = molecular_match(pred, gold)
+        seq = seq_exact(pred_toks, gold_toks)
+        groups = ["all", group]
+        if extra_groups:
+            groups += extra_groups
+        for g in groups:
             c = self.counts[g]
             c["n"] += 1
-            c["class"] += class_match(pred, gold)
-            c["species"] += species_match(pred, gold)
-            c["molecular"] += molecular_match(pred, gold)
-            c["seq"] += seq_exact(pred_toks, gold_toks)
+            c["class"] += cm
+            c["species"] += sp
+            c["molecular"] += mol
+            c["seq"] += seq
+            # chain_split: molecular correct GIVEN species correct (isolates the
+            # chain-split dimension the precursor mass is blind to).
+            c["mol_and_sp"] += int(sp and mol)
             if mass_ok is not None:
                 c["mass_ok"] += bool(mass_ok)
+                # C<->DB swap (mass-blind species error): class right & on the gold
+                # mass shell (mass_ok) but species wrong, at equal ox & chain count,
+                # differing only in the (C,DB) totals. denom = class-correct rows.
+                c["cdb_denom"] += int(cm)
+                cdb = (cm and not sp and bool(mass_ok)
+                       and pred.total_ox == gold.total_ox
+                       and len(pred.chains) == len(gold.chains)
+                       and (pred.total_c != gold.total_c
+                            or pred.total_db != gold.total_db))
+                c["cdb_swap"] += int(cdb)
             if adduct_ok is not None:
                 c["adduct_n"] += 1
                 c["adduct_ok"] += bool(adduct_ok)
@@ -59,6 +79,9 @@ class MetricAccumulator:
                 "seq_exact": c["seq"] / n,
                 "mass_ok": c["mass_ok"] / n,
                 "adduct_acc": c["adduct_ok"] / max(c["adduct_n"], 1),
+                # mass-blind diagnostics (A4 targets these)
+                "chain_split_acc": c["mol_and_sp"] / max(c["species"], 1),
+                "cdb_swap_rate": c["cdb_swap"] / max(c["cdb_denom"], 1),
             }
         return out
 

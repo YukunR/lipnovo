@@ -25,7 +25,7 @@ class MultiheadSelfAttention(nn.Module):
         self.o = nn.Linear(d_model, d_model)
         self.dropout = dropout
 
-    def forward(self, x, add_mask, rope=None):
+    def forward(self, x, add_mask, rope=None, attn_bias=None):
         B, L, _ = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
         q = q.view(B, L, self.h, self.dh).transpose(1, 2)
@@ -35,11 +35,96 @@ class MultiheadSelfAttention(nn.Module):
             cos, sin = rope
             q = apply_rope(q, cos, sin)
             k = apply_rope(k, cos, sin)
+        # add_mask: (B,1,1,L) additive pad mask. attn_bias: (B,h,L,L) per-head
+        # mass-relationship bias (Lever B). Their sum keeps -inf at padded keys.
+        mask = add_mask if attn_bias is None else add_mask + attn_bias
         out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=add_mask,
+            q, k, v, attn_mask=mask,
             dropout_p=self.dropout if self.training else 0.0)
         out = out.transpose(1, 2).contiguous().view(B, L, -1)
         return self.o(out)
+
+
+class DiagIonFingerprint(nn.Module):
+    """D3: class-diagnostic-ion presence fingerprint, added (zero-init) to the
+    precursor conditioning token so the decoder can read ion->class evidence.
+
+    From the mined table (class -> polarity -> [{kind, value}]) we take the UNION
+    of diagnostic features deduped by (kind, polarity, binned m/z). For a spectrum
+    we set ``fp[f] = max intensity of any peak matching feature f within tol`` (0 if
+    none), polarity-gated. A zero-init Linear maps the (F,) vector to ``d_model`` and
+    the result is added to the precursor token => identical at warm-start, learned
+    during retrain; gated by ``model.class_diag_feats``.
+
+    Multi-hot over the ION DICTIONARY (not over classes) keeps it NON-circular: the
+    model learns ion->class itself, rather than being conditioned on a predicted class.
+    """
+
+    POL = {"unknown": 0, "positive": 1, "negative": 2}
+
+    def __init__(self, table: dict, d_model: int, tol_da: float = 0.02) -> None:
+        super().__init__()
+        feats = []                       # (is_nl, center_mz, polarity_id)
+        seen = set()
+        for cls, byp in (table or {}).items():
+            for pol, ents in byp.items():
+                pid = self.POL.get(pol, 0)
+                for e in ents:
+                    key = (e["kind"], pid, round(float(e["value"]), 2))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    feats.append((1.0 if e["kind"] == "nl" else 0.0,
+                                  float(e["value"]), pid))
+        F = max(len(feats), 1)
+        is_nl = torch.tensor([f[0] for f in feats] or [0.0])
+        center = torch.tensor([f[1] for f in feats] or [0.0])
+        polid = torch.tensor([f[2] for f in feats] or [0], dtype=torch.long)
+        self.register_buffer("is_nl", is_nl)        # (F,)
+        self.register_buffer("center", center)      # (F,)
+        self.register_buffer("polid", polid)        # (F,)
+        self.tol = tol_da
+        self.n_feat = len(feats)
+        self.proj = nn.Linear(F, d_model)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, mz, intensity, peak_mask, precursor, polarity):
+        # mz, intensity, peak_mask: (B,P); precursor, polarity: (B,)
+        valid = (~peak_mask).to(mz.dtype)                          # (B,P)
+        mzv = mz[:, :, None]                                       # (B,P,1)
+        val = torch.where(self.is_nl[None, None, :].bool(),
+                          precursor[:, None, None] - mzv, mzv)     # (B,P,F)
+        match = (val - self.center[None, None, :]).abs() <= self.tol
+        w = intensity[:, :, None] * valid[:, :, None] * match.to(mz.dtype)  # (B,P,F)
+        fp = w.max(dim=1).values                                   # (B,F) strongest match
+        pol_ok = (polarity[:, None] == self.polid[None, :]).to(mz.dtype)
+        return self.proj(fp * pol_ok)                              # (B,d)
+
+
+class NLAttentionBias(nn.Module):
+    """Per-head additive attention bias from pairwise m/z deltas.
+
+    For tokens i,j the signed delta ``mz_i - mz_j`` is Fourier-encoded and
+    projected to one scalar per head -> a ``(B, h, L, L)`` bias added to the
+    attention logits. This lets peaks attend by MASS RELATIONSHIP (complementary
+    ions, headgroup / neutral losses); the precursor conditioning token carries
+    precursor m/z, so peak<->precursor deltas are covered by the same mechanism.
+    Zero-init projection => the bias is 0 at warm-start (identical until learned).
+    """
+
+    def __init__(self, n_heads: int, min_wavelength: float,
+                 max_wavelength: float, dim: int = 32) -> None:
+        super().__init__()
+        self.fourier = FourierMZ(dim, min_wavelength, max_wavelength)
+        self.proj = nn.Linear(dim, n_heads)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, mz_full):                       # (B, L)
+        delta = mz_full[:, :, None] - mz_full[:, None, :]   # (B, L, L)
+        bias = self.proj(self.fourier(delta))               # (B, L, L, h)
+        return bias.permute(0, 3, 1, 2)                      # (B, h, L, L)
 
 
 class EncoderLayer(nn.Module):
@@ -53,8 +138,8 @@ class EncoderLayer(nn.Module):
             nn.Dropout(dropout), nn.Linear(ffn_mult * d_model, d_model))
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, x, add_mask, rope=None):
-        x = x + self.drop(self.attn(self.norm1(x), add_mask, rope))
+    def forward(self, x, add_mask, rope=None, attn_bias=None):
+        x = x + self.drop(self.attn(self.norm1(x), add_mask, rope, attn_bias))
         x = x + self.drop(self.ff(self.norm2(x)))
         return x
 
@@ -92,6 +177,25 @@ class SpectrumEncoder(nn.Module):
             self.nl_proj = nn.Linear(d, d)
             nn.init.zeros_(self.nl_proj.weight)
             nn.init.zeros_(self.nl_proj.bias)
+
+        # Lever B: per-head NL/precursor attention bias (zero-init => off at
+        # warm-start). Gated by model.nl_attn_bias; bias Fourier dim is small to
+        # bound the (B,L,L,dim) intermediate.
+        self.nl_attn_bias = cfg.get("nl_attn_bias", False)
+        self.nl_bias = None
+        if self.nl_attn_bias:
+            self.nl_bias = NLAttentionBias(
+                cfg["n_heads"], cfg["fourier_min_wavelength"],
+                cfg["fourier_max_wavelength"], dim=cfg.get("nl_bias_dim", 32))
+
+        # D3: class-diagnostic-ion fingerprint added (zero-init) to the precursor
+        # conditioning token. Gated by model.class_diag_feats; needs the mined table
+        # injected as model_cfg["_diag_table"] by build_model. Off => warm-start-identical.
+        self.class_diag_feats = cfg.get("class_diag_feats", False)
+        self.diag_fp = None
+        if self.class_diag_feats and cfg.get("_diag_table"):
+            self.diag_fp = DiagIonFingerprint(
+                cfg["_diag_table"], d, tol_da=cfg.get("class_diag_tol_da", 0.02))
 
         # conditioning embeddings
         self.adduct_emb = nn.Embedding(n_adducts, d)
@@ -149,7 +253,10 @@ class SpectrumEncoder(nn.Module):
         B = mz.shape[0]
         prec = torch.nan_to_num(batch["precursor_mz"], nan=0.0)
         peaks = self._embed_peaks(mz, intensity, prec)       # (B, P, d)
-        cond = self._cond_tokens(batch)                      # (B, 2, d)
+        cond = self._cond_tokens(batch)                      # (B, 3, d)
+        if self.diag_fp is not None:                         # D3: add to precursor token
+            fp = self.diag_fp(mz, intensity, peak_mask, prec, batch["polarity"])
+            cond = torch.cat([cond[:, :1] + fp[:, None, :], cond[:, 1:]], dim=1)
         x = torch.cat([cond, peaks], dim=1)                  # (B, 2+P, d)
 
         cond_mask = torch.zeros(B, self.N_COND, dtype=torch.bool, device=mz.device)
@@ -161,8 +268,16 @@ class SpectrumEncoder(nn.Module):
             mz_full = torch.cat([torch.zeros(B, self.N_COND, device=mz.device), mz], dim=1)
             rope = build_rope_cache(mz_full, self.d // self.layers[0].attn.h)
 
+        attn_bias = None
+        if self.nl_bias is not None:
+            # cond tokens: precursor m/z at idx 0, 0 for ce/rt; then peak m/z.
+            mz_bias = torch.cat([prec[:, None],
+                                 torch.zeros(B, self.N_COND - 1, device=mz.device),
+                                 mz], dim=1)                 # (B, N_COND+P)
+            attn_bias = self.nl_bias(mz_bias)
+
         for layer in self.layers:
-            x = layer(x, add_mask, rope)
+            x = layer(x, add_mask, rope, attn_bias)
         x = self.norm(x)
         return x, key_pad
 
@@ -173,7 +288,7 @@ class SpectrumEncoder(nn.Module):
         mz, intensity = batch["mz"], batch["intensity"]      # (B, S, P)
         peak_mask, present = batch["peak_mask"], batch["slot_present"]
         B, S, P = mz.shape
-        blocks, pads, mzs = [], [], []
+        blocks, pads, mzs, mz_bias_blocks = [], [], [], []
         for s in range(S):
             sub = {"precursor_mz": batch["precursor_mz"][:, s],
                    "adduct": batch["adduct"][:, s],
@@ -182,6 +297,10 @@ class SpectrumEncoder(nn.Module):
                    "ce": batch["ce"][:, s], "rt": batch["rt"][:, s]}
             cond = self._cond_tokens(sub)                                  # (B, N_COND, d)
             prec_s = torch.nan_to_num(batch["precursor_mz"][:, s], nan=0.0)
+            if self.diag_fp is not None:                                   # D3
+                fp = self.diag_fp(mz[:, s], intensity[:, s], peak_mask[:, s],
+                                  prec_s, batch["polarity"][:, s])
+                cond = torch.cat([cond[:, :1] + fp[:, None, :], cond[:, 1:]], dim=1)
             pk = self._embed_peaks(mz[:, s], intensity[:, s], prec_s) + self.slot_emb[s]  # (B, P, d)
             blocks.append(torch.cat([cond, pk], dim=1))                    # (B, N_COND+P, d)
             absent = ~present[:, s][:, None]                               # (B,1)
@@ -190,12 +309,18 @@ class SpectrumEncoder(nn.Module):
             if self.mz_encoding == "rope":
                 mzs.append(torch.cat([torch.zeros(B, self.N_COND, device=mz.device),
                                       mz[:, s]], dim=1))
+            if self.nl_bias is not None:
+                mz_bias_blocks.append(torch.cat([
+                    prec_s[:, None], torch.zeros(B, self.N_COND - 1, device=mz.device),
+                    mz[:, s]], dim=1))                                     # (B, N_COND+P)
         x = torch.cat(blocks, dim=1)                                       # (B, S*(N_COND+P), d)
         key_pad = torch.cat(pads, dim=1)
         add_mask = _additive_mask(key_pad)
         rope = build_rope_cache(torch.cat(mzs, dim=1), self.d // self.layers[0].attn.h) \
             if self.mz_encoding == "rope" else None
+        attn_bias = self.nl_bias(torch.cat(mz_bias_blocks, dim=1)) \
+            if self.nl_bias is not None else None
         for layer in self.layers:
-            x = layer(x, add_mask, rope)
+            x = layer(x, add_mask, rope, attn_bias)
         x = self.norm(x)
         return x, key_pad

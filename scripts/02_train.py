@@ -16,12 +16,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from lipnovo.utils import load_config            # noqa: E402
-from lipnovo.train import train                  # noqa: E402
+from lipnovo.train import train, train_grpo      # noqa: E402
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/baseline.yaml")
+    ap.add_argument("--mode", default="ce", choices=["ce", "grpo"],
+                    help="ce = teacher-forced training (default); grpo = sequence-level RL fine-tune")
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--resume", default=None, help="checkpoint: restore FULL state (optimizer/LR/step)")
@@ -29,8 +31,9 @@ def main() -> None:
                     help="checkpoint: warm start from WEIGHTS ONLY (fresh optimizer + LR schedule)")
     args = ap.parse_args()
     cfg = load_config(args.config)
-    train(cfg, max_steps=args.max_steps, device=args.device,
-          resume=args.resume, init_from=args.init_from)
+    runner = train_grpo if args.mode == "grpo" else train
+    runner(cfg, max_steps=args.max_steps, device=args.device,
+           resume=args.resume, init_from=args.init_from)
 
 
 if __name__ == "__main__":

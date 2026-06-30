@@ -2,6 +2,8 @@ data_processed*
 
 runs
 
+TODO.md
+
 .vscode
 .claude
 # python bytecode / build artifacts

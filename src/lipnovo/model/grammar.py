@@ -35,6 +35,22 @@ def load_class_chaincount(cfg: dict) -> dict | None:
         return None
     return json.loads(path.read_text(encoding="utf-8"))
 
+
+def load_class_diagnostic_ions(cfg: dict) -> dict | None:
+    """Load the D3 class-diagnostic-ion table if configured and present, else None.
+
+    Built by scripts/12_build_diag_ions.py -> data_processed/class_diagnostic_ions.json
+    = {"classes": {class -> polarity -> [{kind, value, ...}]}, "params": {...}}.
+    Returns the inner dict (classes + params) or None.
+    """
+    p = (cfg.get("data") or {}).get("class_diagnostic_ions_path")
+    if not p:
+        return None
+    path = Path(p)
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
 # expectation stages
 E_CAT, E_CLASS, E_MOD_OR_SUM, E_TC, E_TDB, E_TOX, \
     E_CHAIN_OR_EOS, E_PREFIX_OR_C, E_CC, E_CDB, E_COX, E_DONE = range(12)
@@ -115,16 +131,20 @@ class MassCtx:
     headgroup_lookup: object       # callable(cls, mod, ne, npl) -> list[float]
     db_max: int = 12               # search caps for double-bonds / oxygens
     ox_max: int = 15
+    valid_modifiers: object = None # {class -> [modifier str]} from the mass table;
+                                   # legally-valid modifiers for the class-prune rescue
 
 
-def _build_feasible(masks: "GrammarMasks", mc: MassCtx, lipid_class, modifier,
-                    n_chains_cap: int):
-    """Enumerate (C,DB,Ox) integer triples whose implied precursor m/z is within
-    tolerance, over the candidate headgroups and (n_ether,n_plasm) hypotheses.
+def _feasible_set(masks: "GrammarMasks", mc: MassCtx, lipid_class, modifier,
+                  n_chains_cap: int):
+    """Shared A1 mass-feasibility core. Returns ``(trusted, feasible)``:
 
-    Returns ``None`` when there are no candidate headgroups (signature untrusted/
-    unknown -> no constraint). Otherwise returns the projection dict consumed by
-    :meth:`GrammarState.allowed` at the SUM stages.
+    * ``trusted=False`` => no candidate headgroups (untrusted/unknown signature).
+    * ``feasible`` => set of ``(C,DB,Ox)`` integer triples whose implied precursor
+      m/z is within tolerance (over the candidate headgroups and (n_ether,n_plasm)).
+
+    The single mass implementation reused by both :func:`_build_feasible` (SUM-stage
+    projection) and :func:`class_mass_state` (class-level prune) — no duplication.
     """
     nmax = n_chains_cap if n_chains_cap < GrammarMasks.BIG else 4
     bases: list[float] = []
@@ -136,7 +156,7 @@ def _build_feasible(masks: "GrammarMasks", mc: MassCtx, lipid_class, modifier,
                 if key not in seen:
                     seen.add(key); bases.append(h)
     if not bases:
-        return None
+        return False, set()
 
     int_max = masks.int_max
     db_cap = min(mc.db_max, int_max)
@@ -155,7 +175,21 @@ def _build_feasible(masks: "GrammarMasks", mc: MassCtx, lipid_class, modifier,
                 mz = precursor_mz_from_neutral(h + c * CH2 - db * H2 + ox * OXY, mc.adduct)
                 if mz is not None and mz > 0 and abs(ppm_error(mc.prec_mz, mz)) <= mc.tol:
                     feasible.add((c, db, ox))
-    if not feasible:
+    return True, feasible
+
+
+def _build_feasible(masks: "GrammarMasks", mc: MassCtx, lipid_class, modifier,
+                    n_chains_cap: int):
+    """Enumerate (C,DB,Ox) integer triples whose implied precursor m/z is within
+    tolerance, over the candidate headgroups and (n_ether,n_plasm) hypotheses.
+
+    Returns ``None`` when there are no candidate headgroups (signature untrusted/
+    unknown -> no constraint) OR when no triple fits the mass. Otherwise returns the
+    projection dict consumed by :meth:`GrammarState.allowed` at the SUM stages.
+    (External contract unchanged; the body now reuses :func:`_feasible_set`.)
+    """
+    trusted, feasible = _feasible_set(masks, mc, lipid_class, modifier, n_chains_cap)
+    if not trusted or not feasible:
         return None
 
     c_set = {c for c, _, _ in feasible}
@@ -169,6 +203,49 @@ def _build_feasible(masks: "GrammarMasks", mc: MassCtx, lipid_class, modifier,
         "db_mask": {c: masks.int_ids_of_values(s) for c, s in db_by_c.items()},
         "ox_mask": {cd: masks.int_ids_of_values(s) for cd, s in ox_by_cdb.items()},
     }
+
+
+# --- Class-level mass feasibility (decode.mass_constrain_class) ---------------
+CLASS_UNKNOWN, CLASS_INFEASIBLE, CLASS_FEASIBLE = "UNKNOWN", "INFEASIBLE", "FEASIBLE"
+
+
+def class_mass_state(masks: "GrammarMasks", mc: MassCtx, lipid_class, modifier,
+                     n_chains_cap: int) -> str:
+    """Explicit 3-state class feasibility under the precursor+adduct mass:
+
+    * ``UNKNOWN``    — signature unsupported (no candidate headgroups) => keep.
+    * ``INFEASIBLE`` — trusted signature but NO (C,DB,Ox) fits the mass => prunable.
+    * ``FEASIBLE``   — at least one (C,DB,Ox) fits => keep.
+
+    Pure reuse of :func:`_feasible_set` (the same mass implementation as the SUM stage).
+    """
+    trusted, feasible = _feasible_set(masks, mc, lipid_class, modifier, n_chains_cap)
+    if not trusted:
+        return CLASS_UNKNOWN
+    return CLASS_FEASIBLE if feasible else CLASS_INFEASIBLE
+
+
+def feasible_class_ids(masks: "GrammarMasks", mc: MassCtx):
+    """Split the allowed class-token ids into ``(kept, pruned)`` for the class prune.
+
+    A class is pruned IFF it is ``INFEASIBLE`` at its base signature (modifier=None)
+    AND no LEGALLY-VALID modifier rescues it to ``FEASIBLE``. ``UNKNOWN``/``FEASIBLE``
+    classes are always kept (untrusted/unsupported stay allowed). The rescue set is
+    only ``mc.valid_modifiers[class]`` (modifiers present in the mass table for that
+    class) — arbitrary modifiers are never used to rescue.
+    """
+    valid_mods = getattr(mc, "valid_modifiers", None) or {}
+    kept, pruned = [], []
+    for cid in np.where(masks.m_class)[0]:
+        cid = int(cid)
+        cls = masks.vocab.tokens[cid]
+        cap = int(masks.class_cap[cid])
+        if class_mass_state(masks, mc, cls, None, cap) != CLASS_INFEASIBLE:
+            kept.append(cid); continue                     # UNKNOWN / FEASIBLE -> keep
+        rescued = any(class_mass_state(masks, mc, cls, mod, cap) == CLASS_FEASIBLE
+                      for mod in valid_mods.get(cls, ()))
+        (kept if rescued else pruned).append(cid)
+    return kept, pruned
 
 
 @dataclass

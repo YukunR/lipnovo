@@ -14,9 +14,11 @@ import torch
 
 from .data.vocab import Vocab
 from .data.targets import parse_tokens
-from .model.grammar import GrammarMasks, new_state, MassCtx
+from .model.grammar import (GrammarMasks, new_state, MassCtx, E_CLASS,
+                            feasible_class_ids)
 from .chem.lipid_mass import (CompositionMassModel, ppm_error, candidate_adducts,
                               neutral_mass_from_precursor, ADDUCTS)
+from .chem.fragment_ions import frag_score
 
 NEG = -1e9
 EPS = 1e-9
@@ -54,6 +56,13 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
               for b in range(B)]
     top2_gap = torch.zeros(B, device=device)
 
+    # A1 class-level mass prune (decode.mass_constrain_class): at E_CLASS, forbid
+    # classes that are definitively mass-infeasible for the precursor+adduct. Off =>
+    # this branch never runs (byte-identical). Cached by id(MassCtx) (shared across
+    # a sample's beams). Fallback-safe: never prunes the whole class set.
+    class_prune = bool(dcfg.get("mass_constrain_class"))
+    feas_cache: dict = {}
+
     allow_np = np.zeros((B * beam, V), dtype=bool)   # reused CPU buffer
 
     for t in range(max_len):
@@ -68,7 +77,16 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
                 if finished[b, k]:
                     allow_np[idx, vocab.pad_id] = True
                 else:
-                    allow_np[idx] = states[b][k].allowed()
+                    st = states[b][k]
+                    allow_np[idx] = st.allowed()
+                    if class_prune and st.stage == E_CLASS and st.mass_ctx is not None:
+                        cached = feas_cache.get(id(st.mass_ctx))
+                        if cached is None:
+                            cached = feasible_class_ids(masks, st.mass_ctx)
+                            feas_cache[id(st.mass_ctx)] = cached
+                        kept, pruned = cached
+                        if kept and pruned:        # never prune to empty (fallback)
+                            allow_np[idx, pruned] = False
         allow_buf = torch.from_numpy(allow_np).to(device)
         masked_logp = torch.where(allow_buf, logp, torch.full_like(logp, NEG))
         masked_logp = masked_logp.view(B, beam, V)
@@ -106,6 +124,69 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
         if bool(finished.all()):
             break
     return seqs, scores, finished, top2_gap
+
+
+@torch.no_grad()
+def _sample_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
+                 mass_ctx_list=None, group=6, temperature=1.0, max_len=None):
+    """Sample ``group`` grammar-(and A1-)constrained rollouts per spectrum (GRPO).
+
+    Twin of :func:`_beam_core` but multinomial-samples one token per step instead
+    of beam top-k. Each of the ``B*group`` rollouts is an independent
+    :class:`GrammarState` (the per-sample ``MassCtx`` is shared by reference across
+    that sample's ``group`` states). Returns:
+
+      seqs       (B, G, max_len+1) long  — BOS at 0, sampled tokens, PAD after EOS
+      step_mask  (B, G, max_len, V) bool — the ``allowed()`` support applied at each
+                 step (the masked-policy distribution; reused to recompute exact
+                 log-probs WITH grad for the policy-gradient loss)
+      finished   (B, G) bool
+    """
+    dcfg = cfg["decode"]
+    max_len = max_len or dcfg["max_len"]
+    B = mem.shape[0]; V = len(vocab); G = group
+    N = B * G
+    d = mem.shape[-1]; M = mem.shape[1]
+    mem_e = mem.unsqueeze(1).expand(B, G, M, d).reshape(N, M, d)
+    mam_e = mem_add_mask.unsqueeze(1).expand(B, G, 1, 1, M).reshape(N, 1, 1, M)
+
+    seqs = torch.full((N, max_len + 1), vocab.pad_id, dtype=torch.long, device=device)
+    seqs[:, 0] = vocab.bos_id
+    finished = torch.zeros(N, dtype=torch.bool, device=device)
+    step_mask = torch.zeros(N, max_len, V, dtype=torch.bool, device=device)
+
+    def _mc(i):
+        return mass_ctx_list[i // G] if mass_ctx_list is not None else None
+    states = [new_state(masks, enforce_sum, _mc(i)) for i in range(N)]
+
+    allow_np = np.zeros((N, V), dtype=bool)
+    for t in range(max_len):
+        dec_in = seqs[:, : t + 1]
+        logits = model.decoder(dec_in, mem_e, mam_e)[:, -1, :]      # (N, V)
+        allow_np[:] = False
+        for i in range(N):
+            if finished[i]:
+                allow_np[i, vocab.pad_id] = True
+            else:
+                allow_np[i] = states[i].allowed()
+        allow = torch.from_numpy(allow_np).to(device)
+        step_mask[:, t, :] = allow
+        masked = torch.where(allow, logits / temperature,
+                             torch.full_like(logits, NEG))
+        probs = torch.softmax(masked, dim=-1)
+        tok = torch.multinomial(probs, 1).squeeze(1)               # (N,)
+        tok = torch.where(finished, torch.full_like(tok, vocab.pad_id), tok)
+        seqs[:, t + 1] = tok
+        tok_cpu = tok.tolist(); fin_cpu = finished.tolist()
+        for i in range(N):
+            if not fin_cpu[i]:
+                states[i].step(tok_cpu[i])
+        finished = finished | (tok == vocab.eos_id)
+        if bool(finished.all()):
+            break
+    return (seqs.view(B, G, max_len + 1),
+            step_mask.view(B, G, max_len, V),
+            finished.view(B, G))
 
 
 @torch.no_grad()
@@ -158,11 +239,37 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
                      polarity_legend=polarity_legend)
 
 
+def _valid_modifiers_table(mass_model):
+    """``{class -> [modifier strings]}`` that appear in the mass table's signatures
+    (keys ``"class|modifier|n_ether|n_plasm"``). These are the legally-valid
+    modifiers used to rescue an otherwise mass-infeasible class in the class-level
+    prune (:func:`grammar.feasible_class_ids`). Memoized on the model."""
+    cached = getattr(mass_model, "_valid_modifiers_cache", None)
+    if cached is not None:
+        return cached
+    out: dict = {}
+    for tbl in (getattr(mass_model, "exact_sig", None),
+                getattr(mass_model, "cand_sig", None)):
+        if not tbl:
+            continue
+        for key in tbl:
+            parts = key.split("|")
+            if len(parts) >= 2 and parts[1]:
+                out.setdefault(parts[0], set()).add(parts[1])
+    out = {k: sorted(v) for k, v in out.items()}
+    try:
+        mass_model._valid_modifiers_cache = out
+    except Exception:
+        pass
+    return out
+
+
 def _build_mass_ctx(batch, adduct_ids, adduct_legend, mass_model, tol):
     """Build the per-sample MassCtx list for A1 (None where not applicable)."""
     prec = batch["precursor_mz"].detach().cpu().numpy()
     aids = (adduct_ids.detach().cpu().numpy()
             if hasattr(adduct_ids, "detach") else np.asarray(adduct_ids))
+    vmods = _valid_modifiers_table(mass_model)
     out = []
     for b in range(len(aids)):
         a = adduct_legend[int(aids[b])]
@@ -173,7 +280,8 @@ def _build_mass_ctx(batch, adduct_ids, adduct_legend, mass_model, tol):
         if M is None or M <= 0:
             out.append(None); continue
         out.append(MassCtx(M=M, prec_mz=p, adduct=a, tol=tol,
-                           headgroup_lookup=mass_model.headgroup_candidates))
+                           headgroup_lookup=mass_model.headgroup_candidates,
+                           valid_modifiers=vmods))
     return out
 
 
@@ -280,6 +388,12 @@ def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
                     if polarity_legend is not None else None)
         cand_adducts = (candidate_adducts(polarity, adduct_legend)
                         if infer_adduct else None)
+        # A4.1: observed peaks for chain-fragment reranking (gated; off => unused)
+        peaks_mz_b = peaks_int_b = None
+        if dcfg.get("frag_rerank"):
+            keep = (~batch["peak_mask"][b]).detach().cpu().numpy()
+            peaks_mz_b = batch["mz"][b].detach().cpu().numpy()[keep].astype(np.float64)
+            peaks_int_b = batch["intensity"][b].detach().cpu().numpy()[keep].astype(np.float64)
         cands = []
         for k in range(beam):
             toks = _seq_tokens(seqs[b, k].tolist(), vocab)
@@ -305,9 +419,17 @@ def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
             rerank = ll_norm
             if dcfg.get("mass_rerank") and np.isfinite(ppm) and not mass_ok:
                 rerank = ll_norm - dcfg["mass_penalty"]
+            # A4.1: reward chains witnessed by fragment ions (gated; applicability
+            # gate => chainless/non-acyl candidates get None and are unchanged).
+            fs = None
+            if peaks_mz_b is not None and adduct is not None:
+                fs = frag_score(comp, peaks_mz_b, peaks_int_b, prec_obs[b], adduct,
+                                tol_ppm=dcfg.get("frag_tol_ppm", 20.0))
+                if fs is not None:
+                    rerank = rerank + dcfg.get("frag_rerank_weight", 0.5) * fs
             cands.append({"tokens": toks, "comp": comp, "logprob_norm": ll_norm,
                           "logprob": float(raw_scores[b, k]), "ppm": ppm,
-                          "mass_ok": mass_ok, "adduct": adduct,
+                          "mass_ok": mass_ok, "adduct": adduct, "frag_score": fs,
                           "adduct_prob": adduct_prob, "rerank": rerank})
         cands.sort(key=lambda c: c["rerank"], reverse=True)
         best = cands[0]
