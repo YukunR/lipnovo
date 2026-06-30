@@ -117,6 +117,44 @@ def to_device(batch: dict, device) -> dict:
     return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
 
+def _set_modes(model) -> None:
+    """``model.train()`` but keep a frozen backbone in eval() so its dropout/norm
+    stay deterministic — otherwise frozen-backbone training (only class_head learns)
+    would make decode non-deterministic and break the lambda=0 byte-identity guard.
+    Call this anywhere ``model.train()`` would be used in the training path."""
+    model.train()
+    if getattr(model, "_freeze_backbone", False):
+        for name, mod in model.named_children():
+            if name != "class_head":
+                mod.eval()
+
+
+def _class_aux(cfg: dict, vocab: Vocab, meta: dict):
+    """Build (n_classes, class_vocab_ids, class_freq_weight) for the class-prior head.
+
+    Includes the canonical class-legend check: meta['classes'] (the preprocess
+    legend the head/loss index by) must be exactly the vocab role_class token set,
+    and class_vocab_ids must round-trip to those tokens. Fails fast on drift/reorder.
+    class_freq_weight (inverse-frequency / effective-number, mean 1.0) is built only
+    when loss.class_balanced is set (the GPU-2 ablation arm); else None.
+    """
+    classes = meta["classes"]
+    n_classes = len(classes)
+    cvids = torch.tensor([vocab.stoi[c] for c in classes], dtype=torch.long)
+    assert set(cvids.tolist()) == vocab.id_set(vocab.role_class), \
+        "class legend mismatch: meta['classes'] != vocab.role_class"
+    assert all(vocab.tokens[int(cvids[i])] == classes[i] for i in range(n_classes)), \
+        "class_vocab_ids do not round-trip to meta['classes']"
+    cfw = None
+    if cfg["loss"].get("class_balanced", False):
+        cid = np.asarray(np.load(Path(cfg["data"]["processed_dir"]) / "train" / "class_id.npy"))
+        counts = np.bincount(cid, minlength=n_classes).astype(np.float64)
+        beta = float(cfg["loss"].get("class_freq_beta", 0.999))
+        eff = (1.0 - beta) / (1.0 - np.power(beta, np.maximum(counts, 1.0)))
+        cfw = torch.tensor(eff / eff.mean(), dtype=torch.float32)
+    return n_classes, cvids, cfw
+
+
 @torch.no_grad()
 def quick_val(model, loss_fn, loader, device, pad_id, max_batches=20):
     """Cheap, optimistic teacher-forced validation (loss + token/seq accuracy)."""
@@ -137,7 +175,7 @@ def quick_val(model, loss_fn, loader, device, pad_id, max_batches=20):
         tot_tok += int(mask.sum())
         seq_ok = ((pred == tgt) | ~mask).all(dim=1)
         seq_correct += int(seq_ok.sum()); seq_total += tgt.shape[0]
-    model.train()
+    _set_modes(model)
     return {"val_ce": tot_ce / max(min(max_batches, i + 1), 1),
             "val_tok_acc": correct / max(tot_tok, 1),
             "val_seq_acc_tf": seq_correct / max(seq_total, 1)}
@@ -153,7 +191,7 @@ def decode_val(model, decode_loader, vocab, masks, mass_model, meta, cfg, device
                           meta["adducts"], meta["label_source"], cfg, device,
                           enforce_sum=True, progress=False,
                           polarity_legend=meta["polarity"], adduct_known=False)
-    model.train()                       # beam_search flipped to eval()
+    _set_modes(model)                   # beam_search flipped to eval()
     r = acc.report().get("all", {})
     return {"species": r.get("species_acc", 0.0),
             "molecular": r.get("molecular_acc", 0.0),
@@ -248,7 +286,21 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
     n_adducts, n_polarity = len(meta["adducts"]), len(meta["polarity"])
 
     train_loader, val_loader, decode_loader = build_loaders(cfg, vocab)
-    model = build_model(cfg, len(vocab), vocab.pad_id, n_adducts, n_polarity).to(device)
+    n_classes, class_vocab_ids, class_freq_weight = _class_aux(cfg, vocab, meta)
+    model = build_model(cfg, len(vocab), vocab.pad_id, n_adducts, n_polarity,
+                        n_classes=n_classes, class_vocab_ids=class_vocab_ids).to(device)
+    # Frozen-backbone class-head training (CAR->FA / PC->SPB v1): only class_head
+    # learns; encoder/decoder/aux heads stay bit-identical to the warm-start, so
+    # decode at class_prior_lambda=0 is byte-identical to the base checkpoint. Freeze
+    # BEFORE the optimizer so param_groups (skips requires_grad=False) trains the head
+    # alone. requires_grad flags survive the later warm-start load_state_dict.
+    if cfg["model"].get("freeze_backbone", False):
+        model._freeze_backbone = True
+        for name, mod in model.named_children():
+            if name != "class_head":
+                mod.requires_grad_(False)
+        ntr = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        print(f"[freeze] backbone frozen; training class_head only ({ntr/1e3:.1f}K params)")
     print(f"Model params: {sum(p.numel() for p in model.parameters())/1e6:.1f}M "
           f"| device {device} | vocab {len(vocab)}")
 
@@ -259,7 +311,8 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
         class_token_mask[i] = 1.0
     loss_fn = LipNovoLoss(vocab.pad_id, int_value, cfg["loss"],
                           tcfg["label_smoothing"],
-                          class_token_mask=class_token_mask).to(device)
+                          class_token_mask=class_token_mask,
+                          class_freq_weight=class_freq_weight).to(device)
     opt = torch.optim.AdamW(param_groups(model, tcfg["weight_decay"]),
                             lr=tcfg["lr"], betas=(0.9, 0.98))
     # cosine decay to lr_min_ratio over (lr_decay_steps or the effective max_steps,
@@ -293,7 +346,7 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
     max_steps = max_steps or tcfg["max_steps"]
     accum = tcfg["grad_accum"]
     t0 = time.time()
-    model.train()
+    _set_modes(model)
     opt.zero_grad(set_to_none=True)
 
     done = False
@@ -327,16 +380,19 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
                 sched.step()
 
             lv = {k: float(ld[k].detach()) for k in
-                  ("loss", "ce", "mass", "sum", "adduct", "adduct_acc")}
+                  ("loss", "ce", "mass", "sum", "adduct", "adduct_acc",
+                   "class_head", "class_head_acc")}
             rate = (step + 1) * tcfg["batch_size"] / (time.time() - t0)
 
             if step % tcfg["log_every"] == 0:
                 print(f"step {step:>7} | loss {lv['loss']:.4f} ce {lv['ce']:.4f} "
                       f"mass {lv['mass']:.4f} sum {lv['sum']:.4f} "
                       f"add {lv['adduct']:.3f} (acc {lv['adduct_acc']:.3f}) "
+                      f"cls {lv['class_head']:.3f} (acc {lv['class_head_acc']:.3f}) "
                       f"| lr {sched.get_last_lr()[0]:.2e} "
                       f"| {rate:.0f} spec/s")
-                for k in ("loss", "ce", "mass", "sum", "adduct", "adduct_acc"):
+                for k in ("loss", "ce", "mass", "sum", "adduct", "adduct_acc",
+                          "class_head", "class_head_acc"):
                     writer.add_scalar(f"train/{k}", lv[k], step)
                 writer.add_scalar("train/lr", sched.get_last_lr()[0], step)
 

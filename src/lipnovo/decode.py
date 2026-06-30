@@ -26,13 +26,19 @@ EPS = 1e-9
 
 @torch.no_grad()
 def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
-               mass_ctx_list=None):
+               mass_ctx_list=None, class_logp=None):
     """Grammar-constrained beam search over a precomputed encoder memory.
     Returns (seqs, scores, finished, top2_gap). Shared by single-mode and fused decode.
 
     ``mass_ctx_list`` (A1): optional length-B list of per-sample ``MassCtx`` (or
     None entries) that hard-constrains the <SUM> integers to precursor-mass-
     consistent values. ``None`` => unconstrained (byte-identical to the legacy path).
+
+    ``class_logp`` (class-prior fusion): optional ``(B, V)`` tensor =
+    ``lambda * log_softmax(class_head_logits)`` scattered onto class-token vocab ids
+    (0 elsewhere). Added to the masked log-probs of beams sitting at ``E_CLASS`` so
+    the discriminative class head re-ranks the surviving (grammar-allowed, mass-kept)
+    classes. ``None`` => never runs (byte-identical to the legacy path).
     """
     dcfg = cfg["decode"]
     beam = dcfg["beam_size"]
@@ -71,6 +77,7 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
         logp = torch.log_softmax(logits, dim=-1)
 
         allow_np[:] = False
+        cls_rows = []
         for b in range(B):
             for k in range(beam):
                 idx = b * beam + k
@@ -87,8 +94,17 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
                         kept, pruned = cached
                         if kept and pruned:        # never prune to empty (fallback)
                             allow_np[idx, pruned] = False
+                    if class_logp is not None and st.stage == E_CLASS:
+                        cls_rows.append((idx, b))
         allow_buf = torch.from_numpy(allow_np).to(device)
         masked_logp = torch.where(allow_buf, logp, torch.full_like(logp, NEG))
+        # class-prior fusion: add lambda*logP_class to E_CLASS beams AFTER masking, so
+        # pruned/disallowed classes (already at NEG) can never be revived; the prior
+        # only re-ranks the surviving, grammar-allowed classes (the CAR-vs-FA /
+        # PC-vs-SPB tie-break, since those are same-mass and survive the prune).
+        if cls_rows:
+            for idx, b in cls_rows:
+                masked_logp[idx] = masked_logp[idx] + class_logp[b]
         masked_logp = masked_logp.view(B, beam, V)
 
         pad_row = torch.full_like(masked_logp, NEG)
@@ -217,6 +233,8 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
     if infer_adduct and getattr(model, "adduct_head", None) is not None:
         adduct_probs = torch.softmax(model.adduct_head(mem[:, 0]), dim=-1).cpu().numpy()
 
+    class_logp = _class_prior_logp(model, mem, batch, vocab, cfg, device)
+
     mass_ctx_list = None
     if cfg["decode"].get("mass_constrain_sum") and mass_model is not None and adduct_legend is not None:
         # A1 needs a fixed adduct per sample to imply the neutral mass:
@@ -232,11 +250,32 @@ def beam_search(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
 
     seqs, scores, finished, top2_gap = _beam_core(
         model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
-        mass_ctx_list=mass_ctx_list)
+        mass_ctx_list=mass_ctx_list, class_logp=class_logp)
     return _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
                      mass_model, adduct_legend, device,
                      infer_adduct=infer_adduct, adduct_probs=adduct_probs,
                      polarity_legend=polarity_legend)
+
+
+def _class_prior_logp(model, mem, batch, vocab, cfg, device):
+    """Build the ``(B, V)`` class-prior fusion tensor for ``_beam_core``, or None.
+
+    Gated on ``decode.class_prior_lambda != 0`` AND a present ``class_head``; returns
+    ``lambda * log_softmax(class_head logits)`` scattered onto the head's class vocab
+    ids (0 elsewhere). Uses ``model.class_logits_decode`` so v2 ion features (if any)
+    feed the head. lambda=0 / no head => None => decode byte-identical.
+    """
+    lam = float(cfg["decode"].get("class_prior_lambda", 0.0))
+    if lam == 0.0 or getattr(model, "class_head", None) is None:
+        return None
+    cvids = getattr(model, "class_vocab_ids", None)
+    if cvids is None:
+        return None
+    cl = model.class_logits_decode(mem, batch).float()       # (B, n_classes)
+    lp = torch.log_softmax(cl, dim=-1)
+    out = torch.zeros(mem.shape[0], len(vocab), device=device)
+    out[:, cvids.to(device)] = lam * lp
+    return out
 
 
 def _valid_modifiers_table(mass_model):

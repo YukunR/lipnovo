@@ -25,7 +25,8 @@ class LipNovoLoss(nn.Module):
 
     def __init__(self, pad_id: int, int_value: torch.Tensor, cfg_loss: dict,
                  label_smoothing: float = 0.1,
-                 class_token_mask: torch.Tensor | None = None) -> None:
+                 class_token_mask: torch.Tensor | None = None,
+                 class_freq_weight: torch.Tensor | None = None) -> None:
         super().__init__()
         self.pad_id = pad_id
         self.register_buffer("int_value", int_value.float(), persistent=False)
@@ -59,6 +60,19 @@ class LipNovoLoss(nn.Module):
         # dominate the gradient budget before the head locks onto precursor m/z.
         self.mass_ramp = max(int(cfg_loss.get("mass_ramp_steps", 1)), 1)
         self.label_smoothing = label_smoothing
+
+        # Discriminative class-prior head loss (CAR->FA / PC->SPB fix). v1 = plain
+        # CE on the class head over batch["class_id"]; the GPU-2 ablation flips
+        # class_balanced=true to use the inverse-frequency class weight. No focal,
+        # no experimental upweight (kept single-factor). w==0 => head untrained.
+        self.w_class_head = float(cfg_loss.get("class_head_weight", 0.0))
+        self.class_head_ramp = max(int(cfg_loss.get("class_head_ramp_steps", 1)), 1)
+        self.class_balanced = bool(cfg_loss.get("class_balanced", False))
+        if class_freq_weight is not None:
+            self.register_buffer("class_freq_weight",
+                                 class_freq_weight.float(), persistent=False)
+        else:
+            self.class_freq_weight = None
 
     def _sum_penalty(self, logits, roles):
         """Squared imbalance between expected chain sums and expected totals."""
@@ -146,6 +160,22 @@ class LipNovoLoss(nn.Module):
 
         total = (self.w_ce * ce + w_mass * mass + w_sum * sum_pen
                  + self.w_adduct * adduct)
+
+        # Discriminative class-prior head: CE on the full-spectrum class classifier.
+        class_loss = logits.new_zeros(())
+        class_acc = logits.new_zeros(())
+        cl = out.get("class_logits")
+        if cl is not None and self.w_class_head > 0:
+            ctgt = batch["class_id"]                          # (B,) legend idx
+            weight = self.class_freq_weight if self.class_balanced else None
+            class_loss = F.cross_entropy(cl, ctgt, weight=weight)
+            with torch.no_grad():
+                class_acc = (cl.argmax(-1) == ctgt).float().mean()
+            w_class = self.w_class_head * min(step / self.class_head_ramp, 1.0)
+            total = total + w_class * class_loss
+
         return {"loss": total, "ce": ce.detach(), "mass": mass.detach(),
                 "sum": sum_pen.detach(), "adduct": adduct.detach(),
-                "adduct_acc": adduct_acc.detach(), "w_sum": torch.tensor(w_sum)}
+                "adduct_acc": adduct_acc.detach(), "w_sum": torch.tensor(w_sum),
+                "class_head": class_loss.detach(),
+                "class_head_acc": class_acc.detach()}
