@@ -194,7 +194,8 @@ class PairedLipidDataset(Dataset):
     """
 
     def __init__(self, shard_dir: str | Path, vocab: Vocab, augment: dict | None = None,
-                 max_tokens: int = 40, seed: int = 0, pair_dropout: float = 0.0) -> None:
+                 max_tokens: int = 40, seed: int = 0, pair_dropout: float = 0.0,
+                 exclude_rows=None) -> None:
         self.base = LipidSpectraDataset(shard_dir, vocab, augment, max_tokens, seed)
         self.pair_dropout = float(pair_dropout)
         self._rng = np.random.default_rng(seed)
@@ -219,10 +220,30 @@ class PairedLipidDataset(Dataset):
             held_ids = {i + 1 for i, b in enumerate(legend) if b in blocks}
             if held_ids:
                 consumed |= np.isin(ik, list(held_ids))
+        # v5 leakage discipline: drop the train rows that are leaked twins of a
+        # grouped DEV/TEST component (their species/InChIKey appears in DEV/TEST).
+        excl = np.zeros(self.base.n, dtype=bool)
+        if exclude_rows is not None and len(exclude_rows):
+            er = np.asarray(list(exclude_rows), dtype=np.int64)
+            er = er[(er >= 0) & (er < self.base.n)]
+            excl[er] = True
+            consumed |= excl
         self.single_rows = np.nonzero(~consumed)[0]
+        # keep only paired molecules with NO excluded row (target/pos/neg)
+        if excl.any():
+            keep = []
+            for m in range(self.M):
+                rows = [int(self.target_idx[m])]
+                rows += [int(x) for x in self.pos_idx[self.pos_off[m]:self.pos_off[m + 1]]]
+                rows += [int(x) for x in self.neg_idx[self.neg_off[m]:self.neg_off[m + 1]]]
+                if not any(excl[r] for r in rows if 0 <= r < self.base.n):
+                    keep.append(m)
+            self.pair_units = np.asarray(keep, dtype=np.int64)
+        else:
+            self.pair_units = np.arange(self.M, dtype=np.int64)
 
     def __len__(self) -> int:
-        return self.M + len(self.single_rows)
+        return len(self.pair_units) + len(self.single_rows)
 
     def _label_from(self, item: dict) -> dict:
         return {k: item[k] for k in ("dec_in", "target", "roles", "neutral_mass",
@@ -232,12 +253,13 @@ class PairedLipidDataset(Dataset):
         return {k: item[k] for k in _SLOT_KEYS}
 
     def __getitem__(self, j: int) -> dict:
-        if j >= self.M:                                   # single-mode unit
-            i = int(self.single_rows[j - self.M])
+        nP = len(self.pair_units)
+        if j >= nP:                                       # single-mode unit
+            i = int(self.single_rows[j - nP])
             it = self.base[i]
             return {"slots": [self._slot_from(it)], **self._label_from(it)}
         # paired molecule: sample one pos + one neg
-        m = j
+        m = int(self.pair_units[j])
         pi = self.pos_idx[self.pos_off[m]:self.pos_off[m + 1]]
         ni = self.neg_idx[self.neg_off[m]:self.neg_off[m + 1]]
         pos = int(pi[self._rng.integers(len(pi))])

@@ -269,6 +269,10 @@ class GrammarState:
     lipid_class: str | None = None
     modifier: str | None = None
     _feasible: object = None       # cached projection dict / {} sentinel / None=not built
+    # Stage-0 explicit per-class decode: force the category/class tokens so a
+    # complete path is guaranteed for each shortlisted class (None => free choice).
+    force_cat_id: int | None = None
+    force_class_id: int | None = None
 
     def clone(self) -> "GrammarState":
         st = GrammarState(self.masks, self.stage, self.tc, self.tdb, self.tox,
@@ -279,6 +283,8 @@ class GrammarState:
         st.lipid_class = self.lipid_class
         st.modifier = self.modifier
         st._feasible = self._feasible
+        st.force_cat_id = self.force_cat_id
+        st.force_class_id = self.force_class_id
         return st
 
     def _ensure_feasible(self):
@@ -295,8 +301,14 @@ class GrammarState:
         m = self.masks
         s = self.stage
         if s == E_CAT:
+            if self.force_cat_id is not None:
+                mm = np.zeros(m.V, dtype=bool); mm[self.force_cat_id] = True
+                return mm
             return m.m_cat
         if s == E_CLASS:
+            if self.force_class_id is not None:
+                mm = np.zeros(m.V, dtype=bool); mm[self.force_class_id] = True
+                return mm
             return m.m_class
         if s == E_MOD_OR_SUM:
             return m.m_mod | m.m_sum | m.m_eos   # <EOS> here = class-level label
@@ -389,5 +401,8 @@ class GrammarState:
 
 
 def new_state(masks: GrammarMasks, enforce_sum: bool = True,
-              mass_ctx: "MassCtx | None" = None) -> GrammarState:
-    return GrammarState(masks, enforce_sum=enforce_sum, mass_ctx=mass_ctx)
+              mass_ctx: "MassCtx | None" = None,
+              force_cat_id: int | None = None,
+              force_class_id: int | None = None) -> GrammarState:
+    return GrammarState(masks, enforce_sum=enforce_sum, mass_ctx=mass_ctx,
+                        force_cat_id=force_cat_id, force_class_id=force_class_id)

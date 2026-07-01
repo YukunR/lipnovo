@@ -91,6 +91,44 @@ class CarIonFeatures(nn.Module):
         return torch.cat([rel_int, ppm, cooc], dim=-1) * pos              # (B,5)
 
 
+class ClassQueryAttention(nn.Module):
+    """v5 Stage-2 (Arm B): learned per-class queries cross-attend to peak tokens.
+
+    One learned query embedding per class attends over the encoded peak tokens
+    (masked by the peak pad) and the attended context is scored to one logit per
+    class — so the module learns directly "which peaks support which class" (the
+    diagnostic-ion -> class evidence the pooled mem[:,0] head missed). Multi-head
+    scaled-dot-product attention; queries ordered by the class legend (same order
+    as ``class_vocab_ids``).
+    """
+
+    def __init__(self, d_model: int, n_classes: int, n_heads: int = 4) -> None:
+        super().__init__()
+        self.h = n_heads
+        self.dh = d_model // n_heads
+        self.q = nn.Parameter(torch.randn(n_classes, d_model) * (d_model ** -0.5))
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.kv = nn.Linear(d_model, 2 * d_model)
+        self.score = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
+
+    def forward(self, peaks, peak_pad):
+        # peaks: (B, L, d); peak_pad: (B, L) bool, True = pad/absent
+        B, L, d = peaks.shape
+        C = self.q.shape[0]
+        q = self.q_proj(self.q)[None].expand(B, C, d)
+        k, v = self.kv(peaks).chunk(2, dim=-1)
+        q = q.view(B, C, self.h, self.dh).transpose(1, 2)          # (B,h,C,dh)
+        k = k.view(B, L, self.h, self.dh).transpose(1, 2)          # (B,h,L,dh)
+        v = v.view(B, L, self.h, self.dh).transpose(1, 2)
+        attn = (q @ k.transpose(-2, -1)) / (self.dh ** 0.5)        # (B,h,C,L)
+        attn = attn.masked_fill(peak_pad[:, None, None, :], float("-inf"))
+        attn = torch.softmax(attn, dim=-1)
+        attn = torch.nan_to_num(attn, nan=0.0)                     # rows with all-pad -> 0
+        ctx = attn @ v                                             # (B,h,C,dh)
+        ctx = ctx.transpose(1, 2).reshape(B, C, d)
+        return self.score(ctx).squeeze(-1)                        # (B, C)
+
+
 class LipNovo(nn.Module):
     """Spectrum encoder + autoregressive token decoder (+ aux mass head)."""
 
@@ -145,6 +183,21 @@ class LipNovo(nn.Module):
                 ion_dim += self.class_car.n_feat
             self.class_head = nn.Sequential(
                 nn.Linear(d + ion_dim, d), nn.GELU(), nn.Linear(d, n_classes))
+        # v5 Stage-2 (Arm B/C): class-query cross-attention + source selector.
+        # class_logits_source: 'head' (v4, mem[:,0]+ion), 'query' (ClassQueryAttention
+        # over peaks), or 'sum' (calibrated head + calibrated query). For 'sum' each
+        # source is LayerNorm-calibrated before adding so the blend is fair.
+        self.class_logits_source = model_cfg.get("class_logits_source", "head")
+        self.class_query = None
+        if self.class_logits_source in ("query", "sum"):
+            if n_classes <= 0:
+                raise ValueError("class_logits_source query/sum requires n_classes>0")
+            self.class_query = ClassQueryAttention(
+                d, n_classes, model_cfg.get("class_query_heads", 4))
+        self.head_cal = self.query_cal = None
+        if self.class_logits_source == "sum":
+            self.head_cal = nn.LayerNorm(n_classes)
+            self.query_cal = nn.LayerNorm(n_classes)
         if class_vocab_ids is not None:
             self.register_buffer("class_vocab_ids",
                                  torch.as_tensor(class_vocab_ids, dtype=torch.long),
@@ -173,16 +226,49 @@ class LipNovo(nn.Module):
         f = self._ion_feats(mz, intensity, peak_mask, precursor, polarity)
         return prec_token if f is None else torch.cat([prec_token, f], dim=-1)
 
+    def _peak_tokens(self, mem, batch):
+        """(peaks, peak_pad) for ClassQueryAttention. Single: mem[:,N_COND:] +
+        batch peak mask. Slotted: gather each slot's peaks (absent slots fully pad)."""
+        nc = self.encoder.N_COND
+        if batch["mz"].dim() == 3:
+            S, P = batch["mz"].shape[1], batch["mz"].shape[2]
+            present = batch["slot_present"]                          # (B,S)
+            peaks, pads = [], []
+            for s in range(S):
+                start = s * (nc + P) + nc
+                peaks.append(mem[:, start:start + P])                # (B,P,d)
+                pads.append(batch["peak_mask"][:, s] | (~present[:, s])[:, None])
+            return torch.cat(peaks, dim=1), torch.cat(pads, dim=1)
+        return mem[:, nc:], batch["peak_mask"]
+
+    def _combine_class(self, head_logits, query_logits):
+        src = self.class_logits_source
+        if src == "query" or head_logits is None:
+            return query_logits
+        if src == "head" or query_logits is None:
+            return head_logits
+        return self.head_cal(head_logits) + self.query_cal(query_logits)   # 'sum'
+
+    def _class_logits_single(self, mem, batch):
+        """Combined class logits for the single-mode path (head and/or query)."""
+        head_logits = None
+        if self.class_head is not None:
+            feat = self._class_feat(mem[:, 0], batch["mz"], batch["intensity"],
+                                    batch["peak_mask"], batch["precursor_mz"],
+                                    batch["polarity"])
+            head_logits = self.class_head(feat)
+        query_logits = None
+        if self.class_query is not None:
+            peaks, pad = self._peak_tokens(mem, batch)
+            query_logits = self.class_query(peaks, pad)
+        if head_logits is None and query_logits is None:
+            return None
+        return self._combine_class(head_logits, query_logits)
+
     @torch.no_grad()
     def class_logits_decode(self, mem, batch):
-        """Class-head logits for the single-mode decode path (used by the prior fusion).
-        Mirrors the single-mode forward branch (mem[:,0] + optional ion feats)."""
-        if self.class_head is None:
-            return None
-        feat = self._class_feat(mem[:, 0], batch["mz"], batch["intensity"],
-                                batch["peak_mask"], batch["precursor_mz"],
-                                batch["polarity"])
-        return self.class_head(feat)
+        """Class logits for the single-mode decode path (used by the prior fusion)."""
+        return self._class_logits_single(mem, batch)
 
     def forward(self, batch):
         mem, mem_add_mask = self.encode(batch)
@@ -195,12 +281,7 @@ class LipNovo(nn.Module):
         adduct_logits = None
         if self.adduct_head is not None:
             adduct_logits = self.adduct_head(mem[:, 0])
-        class_logits = None
-        if self.class_head is not None:
-            feat = self._class_feat(mem[:, 0], batch["mz"], batch["intensity"],
-                                    batch["peak_mask"], batch["precursor_mz"],
-                                    batch["polarity"])
-            class_logits = self.class_head(feat)               # (B, n_classes)
+        class_logits = self._class_logits_single(mem, batch)   # (B, n_classes) or None
         return {"logits": logits, "mass_pred": mass_pred,
                 "adduct_logits": adduct_logits, "class_logits": class_logits,
                 "memory": mem, "mem_add_mask": mem_add_mask}
@@ -222,7 +303,7 @@ class LipNovo(nn.Module):
         adduct_logits = None
         if self.adduct_head is not None:
             adduct_logits = self.adduct_head(prec)                          # (B,S,A)
-        class_logits = None
+        head_logits = None
         if self.class_head is not None:
             feat = mean_prec
             if self.class_ion is not None or self.class_car is not None:
@@ -232,7 +313,13 @@ class LipNovo(nn.Module):
                     for s in range(S)], dim=1)                              # (B,S,Fion)
                 mean_fp = (fps * present[..., None]).sum(1) / denom
                 feat = torch.cat([mean_prec, mean_fp], dim=-1)
-            class_logits = self.class_head(feat)                            # (B, n_classes)
+            head_logits = self.class_head(feat)                            # (B, n_classes)
+        query_logits = None
+        if self.class_query is not None:
+            peaks, pad = self._peak_tokens(mem, batch)                      # gathered slots
+            query_logits = self.class_query(peaks, pad)
+        class_logits = (self._combine_class(head_logits, query_logits)
+                        if (head_logits is not None or query_logits is not None) else None)
         return {"logits": logits, "mass_pred": mass_pred,
                 "adduct_logits": adduct_logits, "class_logits": class_logits,
                 "memory": mem, "mem_add_mask": mem_add_mask}
@@ -249,7 +336,8 @@ def build_model(cfg: dict, vocab_size: int, pad_id: int,
     # Inject the mined class-diagnostic-ion table when any feature needs it: the D3
     # encoder fingerprint (class_diag_feats) or the v2 class-head ion features
     # (class_head_ion_feats). Builds the (is_nl, center, polid) buffers.
-    if (model_cfg.get("class_diag_feats") or model_cfg.get("class_head_ion_feats")) \
+    if (model_cfg.get("class_diag_feats") or model_cfg.get("class_head_ion_feats")
+            or model_cfg.get("perpeak_diag_feats") or model_cfg.get("global_cooccur_token")) \
             and "_diag_table" not in model_cfg:
         from .grammar import load_class_diagnostic_ions
         tbl = load_class_diagnostic_ions(cfg)

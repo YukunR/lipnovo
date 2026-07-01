@@ -45,14 +45,28 @@ def build_loaders(cfg: dict, vocab: Vocab):
     tcfg = cfg["train"]
     proc = Path(cfg["data"]["processed_dir"])
     pair = cfg["data"].get("pair_spectra", False)
+    # v5 leakage discipline: drop train rows that are leaked twins of a grouped
+    # DEV/TEST component (fit-train = train minus drop_train). None => legacy.
+    drop_train = None
+    gsp = cfg["data"].get("grouped_split_path")
+    if gsp and Path(gsp).exists():
+        from .grouped_split import load_grouped_split
+        gs = load_grouped_split(gsp)
+        drop_train = gs.get("drop_train") if gs else None
+        if drop_train:
+            print(f"[grouped-split] fit-train excludes {len(drop_train)} leaked-twin train rows")
     if pair:
         train_ds = PairedLipidDataset(proc / "train", vocab, augment=cfg["augment"],
                                       max_tokens=cfg["data"]["max_tokens"], seed=tcfg["seed"],
-                                      pair_dropout=cfg["data"].get("pair_dropout", 0.0))
+                                      pair_dropout=cfg["data"].get("pair_dropout", 0.0),
+                                      exclude_rows=drop_train)
         train_coll = partial(collate_pairs, pad_id=vocab.pad_id)
     else:
         train_ds = LipidSpectraDataset(proc / "train", vocab, augment=cfg["augment"],
                                        max_tokens=cfg["data"]["max_tokens"], seed=tcfg["seed"])
+        if drop_train:
+            keep = np.setdiff1d(np.arange(train_ds.n), np.asarray(drop_train, dtype=np.int64))
+            train_ds = Subset(train_ds, keep.tolist())
         train_coll = partial(collate, pad_id=vocab.pad_id)
     # val/decode stay SINGLE-MODE (flat) — the regression guard + honest single-mode metric.
     val_ds = LipidSpectraDataset(proc / "val", vocab, augment=None,
@@ -309,12 +323,23 @@ def train(cfg: dict, max_steps: int | None = None, device: str = "cuda",
     class_token_mask = torch.zeros(len(vocab), dtype=torch.float32)
     for i in vocab.id_set(vocab.role_category | vocab.role_class):
         class_token_mask[i] = 1.0
+    # v5: resolve the generalized hard-negative margin pairs (names -> the train
+    # legend indices the class head/query are trained in). Default = none.
+    _legend = {c: i for i, c in enumerate(meta["classes"])}
+    _default_m = float(cfg["loss"].get("car_fa_margin", 2.0))
+    margin_pairs = []
+    for pair in (cfg["loss"].get("class_margin_pairs") or []):
+        a, b = pair[0], pair[1]
+        mrg = float(pair[2]) if len(pair) > 2 else _default_m
+        if a in _legend and b in _legend:
+            margin_pairs.append((_legend[a], _legend[b], mrg))
     loss_fn = LipNovoLoss(vocab.pad_id, int_value, cfg["loss"],
                           tcfg["label_smoothing"],
                           class_token_mask=class_token_mask,
                           class_freq_weight=class_freq_weight,
                           car_idx=(meta["classes"].index("CAR") if "CAR" in meta["classes"] else None),
-                          fa_idx=(meta["classes"].index("FA") if "FA" in meta["classes"] else None)).to(device)
+                          fa_idx=(meta["classes"].index("FA") if "FA" in meta["classes"] else None),
+                          class_margin_pairs=(margin_pairs or None)).to(device)
     opt = torch.optim.AdamW(param_groups(model, tcfg["weight_decay"]),
                             lr=tcfg["lr"], betas=(0.9, 0.98))
     # cosine decay to lr_min_ratio over (lr_decay_steps or the effective max_steps,

@@ -26,7 +26,8 @@ EPS = 1e-9
 
 @torch.no_grad()
 def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
-               mass_ctx_list=None, class_logp=None):
+               mass_ctx_list=None, class_logp=None,
+               force_cat_ids=None, force_class_ids=None):
     """Grammar-constrained beam search over a precomputed encoder memory.
     Returns (seqs, scores, finished, top2_gap). Shared by single-mode and fused decode.
 
@@ -58,7 +59,15 @@ def _beam_core(model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
 
     def _mc(b):
         return mass_ctx_list[b] if mass_ctx_list is not None else None
-    states = [[new_state(masks, enforce_sum, _mc(b)) for _ in range(beam)]
+
+    def _fcat(b):
+        return int(force_cat_ids[b]) if force_cat_ids is not None else None
+
+    def _fcls(b):
+        return int(force_class_ids[b]) if force_class_ids is not None else None
+    states = [[new_state(masks, enforce_sum, _mc(b),
+                         force_cat_id=_fcat(b), force_class_id=_fcls(b))
+               for _ in range(beam)]
               for b in range(B)]
     top2_gap = torch.zeros(B, device=device)
 
@@ -314,7 +323,8 @@ def _class_head_logp(model, mem, batch, vocab, cfg, device):
     ion (CAR 85.03/144.11, PC 184.0733; positive-mode) are zeroed out — so the head
     term only re-ranks spectra that actually carry diagnostic-ion evidence, leaving
     non-diagnostic spectra at the baseline decode (cuts the library/all regression)."""
-    if float(cfg["decode"].get("class_finalize_weight", 0.0)) == 0.0:
+    if float(cfg["decode"].get("class_finalize_weight", 0.0)) == 0.0 \
+            and not cfg["decode"].get("class_path_arbitration"):
         return None
     if getattr(model, "class_head", None) is None or getattr(model, "class_vocab_ids", None) is None:
         return None
@@ -491,6 +501,61 @@ def _best_adduct(mass_model, comp, candidates, adduct_probs_b, legend_index,
     return best
 
 
+def _calib(x: float, c: dict | None) -> float:
+    """Apply a locked per-term calibration (standardize) so the unified-score terms
+    enter on a comparable scale. ``c={'mean','std'}`` fit offline on the DEV
+    calibration fold; ``None``/empty => identity. Non-finite -> 0 (term absent)."""
+    if not np.isfinite(x):
+        return 0.0
+    if not c:
+        return float(x)
+    return (float(x) - c.get("mean", 0.0)) / (c.get("std", 1.0) or 1.0)
+
+
+def _arbitrate_class_path(cands, dcfg):
+    """Stage-0 unified per-class path arbitration.
+
+    Picks, per lipid class, the best COMPLETE candidate path, scores each class's
+    best path with a calibrated, incrementally-weighted unified score
+    ``U = z(ll_norm) + w_prior*z(class_prior) + w_mass*mass_term + w_frag*z(frag)``
+    and returns the argmax-U candidate. Per-term calibration + weights are LOCKED
+    offline (DEV calibration/select folds). Weights default 0 so, with the
+    arbitration flag off, this is never called (byte-identical).
+    """
+    calib = dcfg.get("class_path_calib") or {}
+    wp = float(dcfg.get("class_path_w_prior", 0.0))
+    wm = float(dcfg.get("class_path_w_mass", 0.0))
+    wf = float(dcfg.get("class_path_w_frag", 0.0))
+    # best complete path per class (by raw ll_norm; arbitration scores across classes)
+    best_by_cls: dict = {}
+    for c in cands:
+        comp = c["comp"]
+        if not comp.ok or comp.lipid_class is None or comp.total_c is None:
+            continue
+        cur = best_by_cls.get(comp.lipid_class)
+        if cur is None or c["logprob_norm"] > cur["logprob_norm"]:
+            best_by_cls[comp.lipid_class] = c
+    if not best_by_cls:
+        return max(cands, key=lambda c: c["rerank"])
+
+    def U(c):
+        u = _calib(c["logprob_norm"], calib.get("ll"))
+        if wp:
+            u += wp * _calib(c.get("class_prior_lp", float("nan")), calib.get("prior"))
+        if wm:
+            # bounded mass term: 0 if consistent, else -1 (calibration-free, in [-1,0])
+            u += wm * (0.0 if c.get("mass_ok") else -1.0)
+        if wf:
+            fs = c.get("frag_score")
+            if fs is not None:
+                u += wf * _calib(float(fs), calib.get("frag"))
+        return u
+
+    winner = max(best_by_cls.values(), key=U)
+    winner["class_path_U"] = U(winner)
+    return winner
+
+
 def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
               mass_model, adduct_legend, device,
               infer_adduct=False, adduct_probs=None, polarity_legend=None,
@@ -498,6 +563,13 @@ def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
     dcfg = cfg["decode"]
     B, beam = scores.shape
     class_finalize_w = float(dcfg.get("class_finalize_weight", 0.0))
+    arbitrate = bool(dcfg.get("class_path_arbitration"))
+    # ion gate (B,) for class_path_ion_gated: only arbitrate spectra carrying a
+    # diagnostic ion; others fall back to the plain rerank pick.
+    path_gate = None
+    if arbitrate and dcfg.get("class_path_ion_gated"):
+        path_gate = _diag_ion_gate(batch, (85.03, 144.11, 184.0733), device
+                                   ).detach().cpu().numpy()
     results = []
     prec_obs = batch["precursor_mz"].detach().cpu().numpy()
     adduct_ids = batch["adduct"].detach().cpu().numpy()
@@ -550,6 +622,12 @@ def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
                 cid = vocab.stoi.get(comp.lipid_class)
                 if cid is not None:
                     rerank = rerank + class_finalize_w * float(head_logp[b, cid])
+            # class prior for Stage-0 arbitration (independent of the finalize term)
+            class_prior_lp = float("nan")
+            if head_logp is not None and comp.lipid_class is not None:
+                cid2 = vocab.stoi.get(comp.lipid_class)
+                if cid2 is not None:
+                    class_prior_lp = float(head_logp[b, cid2])
             # A4.1: reward chains witnessed by fragment ions (gated; applicability
             # gate => chainless/non-acyl candidates get None and are unchanged).
             fs = None
@@ -561,9 +639,14 @@ def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
             cands.append({"tokens": toks, "comp": comp, "logprob_norm": ll_norm,
                           "logprob": float(raw_scores[b, k]), "ppm": ppm,
                           "mass_ok": mass_ok, "adduct": adduct, "frag_score": fs,
-                          "adduct_prob": adduct_prob, "rerank": rerank})
-        cands.sort(key=lambda c: c["rerank"], reverse=True)
-        best = cands[0]
+                          "adduct_prob": adduct_prob, "rerank": rerank,
+                          "class_prior_lp": class_prior_lp})
+        if arbitrate and (path_gate is None or path_gate[b] > 0):
+            cands.sort(key=lambda c: c["rerank"], reverse=True)   # stable secondary order
+            best = _arbitrate_class_path(cands, dcfg)
+        else:
+            cands.sort(key=lambda c: c["rerank"], reverse=True)
+            best = cands[0]
         best["beam_gap"] = float(top2_gap[b]) if beam > 1 else 0.0
         best["n_peaks"] = int((~batch["peak_mask"][b]).sum())
         best["adduct_id"] = (legend_index.get(best["adduct"], 0)
@@ -575,6 +658,127 @@ def _finalize(seqs, scores, finished, top2_gap, batch, vocab, cfg,
 
 def _set_adduct_in(batch, ids):
     batch["adduct_in"] = ids
+
+
+@torch.no_grad()
+def beam_search_shortlist(model, batch, vocab: Vocab, masks: GrammarMasks, cfg: dict,
+                          mass_model: CompositionMassModel | None = None,
+                          adduct_legend: list[str] | None = None,
+                          device=None, enforce_sum: bool = True,
+                          infer_adduct: bool = False,
+                          polarity_legend: list[str] | None = None,
+                          fixed_adduct_ids=None,
+                          cat_of: dict | None = None,
+                          confusion: dict | None = None,
+                          topk_prior: int = 3):
+    """Stage-0 EXPLICIT per-class shortlist decode.
+
+    Builds a LABEL-INDEPENDENT class shortlist per sample
+    (mass-feasible ∪ top-k class-prior ∪ a pre-fixed confusion expansion), then
+    EXPLICITLY decodes one forced-class path per shortlisted class (so every
+    shortlisted class is guaranteed a complete path), and arbitrates across the
+    per-class best complete paths with the calibrated unified score
+    (:func:`_arbitrate_class_path`). Returns the per-sample best dict, same shape
+    as :func:`beam_search`.
+
+    ``cat_of``: ``{class_vocab_id -> category_vocab_id}`` (forces a consistent
+    category). ``confusion``: ``{class_vocab_id -> [confuser_vocab_ids]}`` (static,
+    gold-independent, e.g. CAR<->FA, PC<->SPB).
+    """
+    device = device or next(model.parameters()).device
+    model.eval()
+    mem, mem_add_mask = model.encode(batch)
+    B = mem.shape[0]
+    cat_of = cat_of or {}
+    confusion = confusion or {}
+
+    adduct_probs = None
+    if infer_adduct and getattr(model, "adduct_head", None) is not None:
+        adduct_probs = torch.softmax(model.adduct_head(mem[:, 0]), dim=-1).cpu().numpy()
+
+    # class-head prior over vocab class ids (for shortlist top-k + arbitration term).
+    # Computed directly here (the _class_head_logp gate is for the finalize term).
+    head_logp = None
+    cvids = getattr(model, "class_vocab_ids", None)
+    if getattr(model, "class_head", None) is not None and cvids is not None:
+        cl = model.class_logits_decode(mem, batch).float()
+        lp = torch.log_softmax(cl, dim=-1)
+        out = torch.zeros(mem.shape[0], len(vocab), device=device)
+        out[:, cvids.to(device)] = lp
+        head_logp = out.detach().cpu().numpy()
+    class_ids = sorted(int(i) for i in np.where(masks.m_class)[0])
+
+    # A1 mass context (same derivation as beam_search)
+    mass_ctx_list = None
+    if cfg["decode"].get("mass_constrain_sum") and mass_model is not None and adduct_legend is not None:
+        aids = fixed_adduct_ids
+        if aids is None and adduct_probs is not None and polarity_legend is not None:
+            aids = _prior_adduct_ids(batch, adduct_probs, adduct_legend, polarity_legend)
+        if aids is not None:
+            mass_ctx_list = _build_mass_ctx(batch, aids, adduct_legend,
+                                            mass_model, cfg["decode"]["mass_ppm_tol"])
+
+    # per-sample label-independent shortlist (sets of class vocab ids)
+    prior_topk = None
+    if head_logp is not None:
+        cid_arr = np.array(class_ids)
+        hl = head_logp[:, cid_arr]                       # (B, n_class) log-probs
+        order = np.argsort(-hl, axis=1)[:, :max(topk_prior, 0)]
+        prior_topk = [set(int(cid_arr[j]) for j in order[b]) for b in range(B)]
+    shortlist = []
+    for b in range(B):
+        s = set()
+        if mass_ctx_list is not None and mass_ctx_list[b] is not None:
+            kept, _pruned = feasible_class_ids(masks, mass_ctx_list[b])
+            s |= set(int(i) for i in kept)
+        else:
+            s |= set(class_ids)                          # no mass info -> all classes
+        if prior_topk is not None:
+            s |= prior_topk[b]
+        for c in list(s):                                # static confusion expansion
+            s |= set(confusion.get(c, ()))
+        s = {c for c in s if c in class_ids}             # keep only real class tokens
+        shortlist.append(s)
+
+    union = sorted(set().union(*shortlist)) if shortlist else []
+
+    # inner finalize must NOT recurse into arbitration (it returns each forced
+    # class's best COMPLETE path; the cross-class arbitration happens below)
+    import copy
+    inner_cfg = copy.deepcopy(cfg)
+    inner_cfg["decode"]["class_path_arbitration"] = False
+
+    per_class = {}                                       # class_id -> list of B dicts
+    for c in union:
+        fcls = np.full(B, c, dtype=np.int64)
+        fcat = np.full(B, cat_of.get(c, -1), dtype=np.int64)
+        if (fcat < 0).any():                             # need a category to force
+            # fall back: leave category free (grammar allows class regardless)
+            fcat = None
+        seqs, scores, finished, top2_gap = _beam_core(
+            model, mem, mem_add_mask, vocab, masks, cfg, device, enforce_sum,
+            mass_ctx_list=mass_ctx_list, class_logp=None,
+            force_cat_ids=fcat, force_class_ids=fcls)
+        per_class[c] = _finalize(
+            seqs, scores, finished, top2_gap, batch, vocab, inner_cfg,
+            mass_model, adduct_legend, device, infer_adduct=infer_adduct,
+            adduct_probs=adduct_probs, polarity_legend=polarity_legend,
+            head_logp=head_logp)
+
+    dcfg = cfg["decode"]
+    results = []
+    for b in range(B):
+        cands = [per_class[c][b] for c in union if c in shortlist[b]]
+        if not cands:                                    # safety: unconstrained decode
+            return beam_search(model, batch, vocab, masks, cfg, mass_model,
+                               adduct_legend, device=device, enforce_sum=enforce_sum,
+                               infer_adduct=infer_adduct, polarity_legend=polarity_legend,
+                               fixed_adduct_ids=fixed_adduct_ids)
+        best = _arbitrate_class_path(cands, dcfg)
+        best["candidates"] = cands
+        best["shortlist_size"] = len(shortlist[b])
+        results.append(best)
+    return results
 
 
 @torch.no_grad()

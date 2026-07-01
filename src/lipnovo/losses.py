@@ -27,7 +27,8 @@ class LipNovoLoss(nn.Module):
                  label_smoothing: float = 0.1,
                  class_token_mask: torch.Tensor | None = None,
                  class_freq_weight: torch.Tensor | None = None,
-                 car_idx: int | None = None, fa_idx: int | None = None) -> None:
+                 car_idx: int | None = None, fa_idx: int | None = None,
+                 class_margin_pairs: list | None = None) -> None:
         super().__init__()
         self.pad_id = pad_id
         self.register_buffer("int_value", int_value.float(), persistent=False)
@@ -66,7 +67,8 @@ class LipNovoLoss(nn.Module):
         # CE on the class head over batch["class_id"]; the GPU-2 ablation flips
         # class_balanced=true to use the inverse-frequency class weight. No focal,
         # no experimental upweight (kept single-factor). w==0 => head untrained.
-        self.w_class_head = float(cfg_loss.get("class_head_weight", 0.0))
+        self.w_class_head = float(cfg_loss.get("class_total_weight",
+                                               cfg_loss.get("class_head_weight", 0.0)))
         self.class_head_ramp = max(int(cfg_loss.get("class_head_ramp_steps", 1)), 1)
         self.class_balanced = bool(cfg_loss.get("class_balanced", False))
         if class_freq_weight is not None:
@@ -78,10 +80,20 @@ class LipNovoLoss(nn.Module):
         # self.exp_weight + the is_exp mask. 1.0 => plain mean (control).
         self.class_exp_weight = float(cfg_loss.get("class_head_exp_weight",
                                                    cfg_loss.get("experimental_weight", 1.0)))
-        # 2c: CAR-vs-FA pairwise hinge on the head logits — push logit[CAR]-logit[FA]
-        # past +margin on CAR rows and past -margin on FA rows. Off (weight 0) => control.
-        self.car_fa_margin_w = float(cfg_loss.get("car_fa_margin_weight", 0.0))
-        self.car_fa_margin = float(cfg_loss.get("car_fa_margin", 2.0))
+        # v5 Stage-2: generalized hard-negative margin over a list of class pairs
+        # (CAR-FA, PC-SPB, ...) on the COMBINED class logits. Each pair = (a_idx,
+        # b_idx, margin). Per-row gated: round-1 rule applies the margin only when
+        # the model SEES the gold adduct (adduct_in == adduct), else off; an optional
+        # batch["margin_feasible"] (B, n_pairs) further restricts to rows where the
+        # confuser is mass-feasible. Off (weight 0) => control. car_idx/fa_idx kept
+        # for back-compat (synthesizes a single CAR-FA pair if no list is given).
+        self.class_margin_w = float(cfg_loss.get("class_margin_weight",
+                                                 cfg_loss.get("car_fa_margin_weight", 0.0)))
+        default_margin = float(cfg_loss.get("car_fa_margin", 2.0))
+        pairs = class_margin_pairs
+        if pairs is None and car_idx is not None and fa_idx is not None:
+            pairs = [(car_idx, fa_idx, default_margin)]
+        self.class_margin_pairs = pairs or []
         self.car_idx = car_idx
         self.fa_idx = fa_idx
 
@@ -192,18 +204,31 @@ class LipNovoLoss(nn.Module):
                 class_loss = ce_c.mean()
             with torch.no_grad():
                 class_acc = (cl.argmax(-1) == ctgt).float().mean()
-            # 2c: CAR-vs-FA pairwise hinge on the head logits
-            if self.car_fa_margin_w > 0 and self.car_idx is not None and self.fa_idx is not None:
-                diff = cl[:, self.car_idx] - cl[:, self.fa_idx]     # (B,)
-                is_car = (ctgt == self.car_idx).float()
-                is_fa = (ctgt == self.fa_idx).float()
-                m = self.car_fa_margin
-                hinge = (torch.clamp(m - diff, min=0.0) * is_car      # CAR: diff >= +m
-                         + torch.clamp(m + diff, min=0.0) * is_fa)    # FA:  diff <= -m
-                denom = (is_car + is_fa).sum().clamp_min(1.0)
-                margin_loss = hinge.sum() / denom
+            # v5: generalized hard-negative margin over the configured class pairs,
+            # on the COMBINED logits, per-row gated by adduct visibility (+ optional
+            # mass feasibility). For pair (a,b,m): gold-a rows want logit[a]-logit[b]>=m;
+            # gold-b rows want logit[b]-logit[a]>=m.
+            if self.class_margin_w > 0 and self.class_margin_pairs:
+                seen = None
+                if "adduct_in" in batch and "adduct" in batch:
+                    sv = (batch["adduct_in"] == batch["adduct"]).to(cl.dtype)
+                    seen = sv.amax(dim=1) if sv.dim() > 1 else sv      # (B,): any slot sees gold adduct
+                feas = batch.get("margin_feasible")        # (B, n_pairs) or None
+                for pi, (a, b, m) in enumerate(self.class_margin_pairs):
+                    diff = cl[:, a] - cl[:, b]
+                    is_a = (ctgt == a).to(cl.dtype)
+                    is_b = (ctgt == b).to(cl.dtype)
+                    gate = torch.ones_like(diff)
+                    if seen is not None:
+                        gate = gate * seen
+                    if feas is not None:
+                        gate = gate * feas[:, pi].to(cl.dtype)
+                    hinge = (torch.clamp(m - diff, min=0.0) * is_a
+                             + torch.clamp(m + diff, min=0.0) * is_b) * gate
+                    denom = ((is_a + is_b) * gate).sum().clamp_min(1.0)
+                    margin_loss = margin_loss + hinge.sum() / denom
             w_class = self.w_class_head * min(step / self.class_head_ramp, 1.0)
-            total = total + w_class * class_loss + self.car_fa_margin_w * margin_loss
+            total = total + w_class * class_loss + self.class_margin_w * margin_loss
 
         return {"loss": total, "ce": ce.detach(), "mass": mass.detach(),
                 "sum": sum_pen.detach(), "adduct": adduct.detach(),

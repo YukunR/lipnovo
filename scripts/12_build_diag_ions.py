@@ -29,6 +29,7 @@ Usage::
 """
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import defaultdict
@@ -90,38 +91,46 @@ def _row_features(sh, i: int) -> set:
     return feats
 
 
-def build_table(train_dir: Path, pol_legend, ls_legend, args):
-    """Mine class-discriminative ion/NL features from experimental train rows."""
-    sh = _load_shard(train_dir)
-    classes = sh["classes"]
-    n = len(sh["peak_off"]) - 1
-    idx = np.arange(n)
-    if args.sample and args.sample < n:
-        idx = np.random.default_rng(args.seed).choice(n, args.sample, replace=False)
+def build_table(shards, pol_legend, ls_legend, args):
+    """Mine class-discriminative ion/NL features from experimental fit-train rows.
 
+    ``shards`` is a list of ``(shard_dir, fit_mask_or_None)``; when a fit-mask is
+    given only rows with ``mask[i]`` are mined (used to exclude grouped DEV/TEST
+    rows + leaked train twins → no feature-level leakage).
+    """
     # (pol, class) -> {feature: present_count} ; (pol) -> #spectra per class
     feat_in = defaultdict(lambda: defaultdict(int))
     n_spec = defaultdict(int)               # (pol, class) -> n spectra
     feat_pol = defaultdict(lambda: defaultdict(int))   # pol -> {feature: count over ALL classes}
     n_pol = defaultdict(int)                # pol -> n spectra (all classes)
     n_mined = 0
-    for i in idx:
-        i = int(i)
-        if ls_legend[int(sh["label_source"][i])] not in MINE_SOURCES:
-            continue
-        pol = pol_legend[int(sh["polarity"][i])]
-        if pol == "unknown":
-            continue
-        cls = classes[int(sh["class_id"][i])]
-        feats = _row_features(sh, i)
-        if not feats:
-            continue
-        n_mined += 1
-        n_spec[(pol, cls)] += 1
-        n_pol[pol] += 1
-        for f in feats:
-            feat_in[(pol, cls)][f] += 1
-            feat_pol[pol][f] += 1
+
+    for shard_dir, fit_mask in shards:
+        sh = _load_shard(shard_dir)
+        classes = sh["classes"]
+        n = len(sh["peak_off"]) - 1
+        idx = np.arange(n)
+        if fit_mask is not None:
+            idx = idx[fit_mask[:n]]
+        if args.sample and args.sample < len(idx):
+            idx = np.random.default_rng(args.seed).choice(idx, args.sample, replace=False)
+        for i in idx:
+            i = int(i)
+            if ls_legend[int(sh["label_source"][i])] not in MINE_SOURCES:
+                continue
+            pol = pol_legend[int(sh["polarity"][i])]
+            if pol == "unknown":
+                continue
+            cls = classes[int(sh["class_id"][i])]
+            feats = _row_features(sh, i)
+            if not feats:
+                continue
+            n_mined += 1
+            n_spec[(pol, cls)] += 1
+            n_pol[pol] += 1
+            for f in feats:
+                feat_in[(pol, cls)][f] += 1
+                feat_pol[pol][f] += 1
 
     table = {}                              # class -> polarity -> [feature dicts]
     for (pol, cls), counts in feat_in.items():
@@ -258,6 +267,11 @@ def main() -> None:
     ap.add_argument("--min-class-spec", type=int, default=30,
                     help="min experimental spectra for a (class,polarity) to mine it")
     ap.add_argument("--no-write", action="store_true", help="probe only, do not write the table")
+    ap.add_argument("--grouped-split", default=None,
+                    help="path to grouped_split.json; mine only fit-train rows (exclude DEV/TEST + leaked twins)")
+    ap.add_argument("--out", default=None,
+                    help="output path (default: <class_mass dir>/class_diagnostic_ions.json; "
+                         "use a v5-specific path to avoid overwriting the v4 table)")
     ap.add_argument("--eval-sample", type=int, default=0,
                     help="subsample eval-split rows for the probe (0=all; use for the train/in-silico gate)")
     args = ap.parse_args()
@@ -269,8 +283,27 @@ def main() -> None:
     pol_legend = meta["polarity"]            # fixed legend (same across splits)
     ls_legend = meta["label_source"]         # fixed legend (same across splits)
 
-    print(f"mining diagnostic ions from {proc/'train'} (experimental rows only)...")
-    table, n_mined = build_table(proc / "train", pol_legend, ls_legend, args)
+    # Assemble the fit-train mining shards. With a grouped split we mine train
+    # (minus leaked twins) PLUS the fit-role experimental val/test rows; without
+    # one we fall back to the legacy train-only mining.
+    import numpy as _np
+    from lipnovo.grouped_split import load_grouped_split, fit_train_mask
+    shards = []
+    gsplit = load_grouped_split(args.grouped_split) if args.grouped_split else None
+    if gsplit is not None:
+        for sp in ("train", "val", "test"):
+            d = proc / sp
+            if not d.exists():
+                continue
+            n = len(_np.load(d / "peak_off.npy")) - 1
+            shards.append((d, fit_train_mask(gsplit, sp, n)))
+        print(f"mining diagnostic ions from FIT-TRAIN rows of "
+              f"{[s[0].name for s in shards]} (grouped split {Path(args.grouped_split).name})")
+    else:
+        shards = [(proc / "train", None)]
+        print(f"mining diagnostic ions from {proc/'train'} (experimental rows only, no grouped split)")
+
+    table, n_mined = build_table(shards, pol_legend, ls_legend, args)
     n_entries = sum(len(b) for b in table.values())
     print(f"mined {n_mined} experimental spectra; "
           f"{len(table)} classes, {n_entries} (class,polarity) entries")
@@ -278,11 +311,15 @@ def main() -> None:
     out = {"classes": table,
            "params": {"bin": BIN, "tol_bins": TOL_BINS, "min_int": MIN_INT,
                       "nl_min": NL_MIN, "nl_max": NL_MAX, "top_k": args.top_k,
-                      "min_freq": args.min_freq, "min_spec": args.min_spec}}
+                      "min_freq": args.min_freq, "min_spec": args.min_spec,
+                      "grouped_split": (gsplit.get("hash") if gsplit else None)}}
+    out["hash"] = hashlib.sha1(
+        json.dumps(out["classes"], sort_keys=True).encode()).hexdigest()
     if not args.no_write:
-        out_path = Path(cfg["data"]["class_mass_path"]).parent / "class_diagnostic_ions.json"
+        out_path = (Path(args.out) if args.out
+                    else Path(cfg["data"]["class_mass_path"]).parent / "class_diagnostic_ions.json")
         out_path.write_text(json.dumps(out, indent=0), encoding="utf-8")
-        print(f"wrote {out_path}")
+        print(f"wrote {out_path}  (table hash {out['hash'][:12]})")
 
     m = load_novel_manifest(proc, args.eval_split, vocab=vocab, check=False)
     sp_novel = m.get("sp_novel_rows") if m else None

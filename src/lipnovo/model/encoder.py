@@ -102,6 +102,73 @@ class DiagIonFingerprint(nn.Module):
         return self.proj(fp * pol_ok)                              # (B,d)
 
 
+class PerPeakDiagIonFeatures(nn.Module):
+    """v5 Stage-1: per-PEAK diagnostic-ion evidence attached to each peak token.
+
+    Unlike :class:`DiagIonFingerprint` (one pooled vector on the precursor token,
+    which was D3-inert), this attaches evidence to EACH peak so the encoder learns
+    which peaks support which class. For peak ``p`` and diagnostic feature ``f`` we
+    form two PEAK-LOCAL channels, preserving WHICH ion the peak matches:
+
+      * ``match_f * rel_intensity``  — the peak's per-spectrum relative intensity if
+        it matches feature ``f`` within ``tol_da`` (0 otherwise);
+      * ``match_f * ppm_offset``     — the signed ppm offset to ``f``'s center,
+        clipped to ``±ppm_clip`` and scaled to ~[-1,1] (0 when no match, so the
+        match channel disambiguates "0 = no match" from "0 = exact match").
+
+    NL features use ``precursor - mz``; ion features use ``mz``. Polarity-gated. A
+    zero-init ``Linear(2F, d)`` maps the (B,P,2F) stack to (B,P,d) and is ADDED to
+    the peak embedding => identical at warm-start, learned during retrain. Gated by
+    ``model.perpeak_diag_feats``.
+    """
+
+    POL = {"unknown": 0, "positive": 1, "negative": 2}
+
+    def __init__(self, table: dict, d_model: int, tol_da: float = 0.02,
+                 ppm_clip: float = 50.0) -> None:
+        super().__init__()
+        feats = []                       # (is_nl, center_mz, polarity_id)
+        seen = set()
+        for cls, byp in (table or {}).items():
+            for pol, ents in byp.items():
+                pid = self.POL.get(pol, 0)
+                for e in ents:
+                    key = (e["kind"], pid, round(float(e["value"]), 2))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    feats.append((1.0 if e["kind"] == "nl" else 0.0,
+                                  float(e["value"]), pid))
+        F = max(len(feats), 1)
+        self.register_buffer("is_nl", torch.tensor([f[0] for f in feats] or [0.0]))
+        self.register_buffer("center", torch.tensor([f[1] for f in feats] or [0.0]))
+        self.register_buffer("polid", torch.tensor([f[2] for f in feats] or [0],
+                                                    dtype=torch.long))
+        self.tol = tol_da
+        self.ppm_clip = ppm_clip
+        self.n_feat = len(feats)
+        self.proj = nn.Linear(2 * F, d_model)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(self, mz, intensity, peak_mask, precursor, polarity):
+        # mz, intensity, peak_mask: (B,P); precursor, polarity: (B,)
+        valid = (~peak_mask).to(mz.dtype)                              # (B,P)
+        mx = (intensity * valid).amax(dim=1, keepdim=True).clamp_min(1e-9)
+        rel = intensity / mx                                           # (B,P) per-spectrum
+        mzv = mz[:, :, None]                                           # (B,P,1)
+        val = torch.where(self.is_nl[None, None, :].bool(),
+                          precursor[:, None, None] - mzv, mzv)         # (B,P,F)
+        diff = val - self.center[None, None, :]                        # (B,P,F)
+        match = diff.abs() <= self.tol
+        pol_ok = (polarity[:, None] == self.polid[None, :])[:, None, :]  # (B,1,F)
+        m = (match & pol_ok & valid.bool()[:, :, None]).to(mz.dtype)   # (B,P,F)
+        ppm = (diff / self.center[None, None, :].clamp_min(1e-6)) * 1e6
+        ppm = (ppm.clamp(-self.ppm_clip, self.ppm_clip) / self.ppm_clip)
+        feat = torch.cat([m * rel[:, :, None], m * ppm], dim=-1)       # (B,P,2F)
+        return self.proj(feat)                                         # (B,P,d)
+
+
 class NLAttentionBias(nn.Module):
     """Per-head additive attention bias from pairwise m/z deltas.
 
@@ -197,6 +264,37 @@ class SpectrumEncoder(nn.Module):
             self.diag_fp = DiagIonFingerprint(
                 cfg["_diag_table"], d, tol_da=cfg.get("class_diag_tol_da", 0.02))
 
+        # v5 Stage-1: per-PEAK diagnostic-ion features (zero-init => off at warm-start).
+        # Gated by model.perpeak_diag_feats; needs the mined table in _diag_table.
+        self.perpeak_diag_feats = cfg.get("perpeak_diag_feats", False)
+        self.perpeak_diag = None
+        if self.perpeak_diag_feats and cfg.get("_diag_table"):
+            self.perpeak_diag = PerPeakDiagIonFeatures(
+                cfg["_diag_table"], d, tol_da=cfg.get("class_diag_tol_da", 0.02),
+                ppm_clip=cfg.get("perpeak_ppm_clip", 50.0))
+
+        # v5 Stage-1: dedicated spectrum-GLOBAL co-occurrence token (a 4th cond
+        # token), kept SEPARATE from the per-peak features. Content comes entirely
+        # from the co-occurrence projection (real) OR a learned capacity token
+        # (dummy control, to isolate co-occurrence info from added token capacity).
+        # Mutually exclusive; either bumps N_COND 3->4 so all downstream indexing
+        # (key_pad, RoPE/mz_bias, slot stride, head slices) tracks automatically.
+        self.global_cooccur_token = cfg.get("global_cooccur_token", False)
+        self.global_cooccur_dummy = cfg.get("global_cooccur_dummy", False)
+        self.global_cooccur = None
+        self.dummy_global = None
+        if self.global_cooccur_token and cfg.get("_diag_table"):
+            # DiagIonFingerprint pools the per-feature max-match relative intensity
+            # into a (B,F) presence vector = which diagnostic ions co-occur.
+            self.global_cooccur = DiagIonFingerprint(
+                cfg["_diag_table"], d, tol_da=cfg.get("class_diag_tol_da", 0.02))
+        elif self.global_cooccur_dummy:
+            self.dummy_global = nn.Parameter(torch.zeros(d))
+        # N_COND bumps 3->4 ONLY when a global token is actually added, so all
+        # downstream indexing (key_pad, RoPE/mz_bias, slot stride, head slices) tracks.
+        self.N_COND = 3 + (1 if (self.global_cooccur is not None
+                                 or self.dummy_global is not None) else 0)
+
         # conditioning embeddings
         self.adduct_emb = nn.Embedding(n_adducts, d)
         self.polarity_emb = nn.Embedding(n_polarity, d)
@@ -219,7 +317,8 @@ class SpectrumEncoder(nn.Module):
             for _ in range(cfg["enc_layers"])])
         self.norm = nn.LayerNorm(d)
 
-    def _embed_peaks(self, mz, intensity, precursor=None):
+    def _embed_peaks(self, mz, intensity, precursor=None, peak_mask=None,
+                     polarity=None):
         mz_feat = self.mz_proj(self.fourier(mz))
         it_feat = self.int_mlp(torch.stack([intensity, torch.sqrt(intensity.clamp_min(0))], -1))
         out = mz_feat + it_feat
@@ -227,7 +326,20 @@ class SpectrumEncoder(nn.Module):
             # neutral loss = precursor - peak m/z (per peak)
             delta = precursor[:, None] - mz                 # (B, P)
             out = out + self.nl_proj(self.fourier(delta))
+        if self.perpeak_diag is not None and precursor is not None \
+                and peak_mask is not None and polarity is not None:
+            out = out + self.perpeak_diag(mz, intensity, peak_mask, precursor, polarity)
         return out
+
+    def _append_global(self, cond, mz, intensity, peak_mask, prec, polarity, B):
+        """Append the v5 spectrum-global co-occurrence token (or dummy capacity
+        token) as the last cond token, when enabled. No-op otherwise."""
+        if self.global_cooccur is not None:
+            g = self.global_cooccur(mz, intensity, peak_mask, prec, polarity)  # (B,d)
+            return torch.cat([cond, g[:, None, :]], dim=1)
+        if self.dummy_global is not None:
+            return torch.cat([cond, self.dummy_global[None, None, :].expand(B, 1, -1)], dim=1)
+        return cond
 
     def _cond_tokens(self, batch):
         prec = batch["precursor_mz"]
@@ -252,12 +364,15 @@ class SpectrumEncoder(nn.Module):
         mz, intensity, peak_mask = batch["mz"], batch["intensity"], batch["peak_mask"]
         B = mz.shape[0]
         prec = torch.nan_to_num(batch["precursor_mz"], nan=0.0)
-        peaks = self._embed_peaks(mz, intensity, prec)       # (B, P, d)
+        peaks = self._embed_peaks(mz, intensity, prec, peak_mask=peak_mask,
+                                  polarity=batch["polarity"])   # (B, P, d)
         cond = self._cond_tokens(batch)                      # (B, 3, d)
         if self.diag_fp is not None:                         # D3: add to precursor token
             fp = self.diag_fp(mz, intensity, peak_mask, prec, batch["polarity"])
             cond = torch.cat([cond[:, :1] + fp[:, None, :], cond[:, 1:]], dim=1)
-        x = torch.cat([cond, peaks], dim=1)                  # (B, 2+P, d)
+        cond = self._append_global(cond, mz, intensity, peak_mask, prec,
+                                   batch["polarity"], B)      # (B, N_COND, d)
+        x = torch.cat([cond, peaks], dim=1)                  # (B, N_COND+P, d)
 
         cond_mask = torch.zeros(B, self.N_COND, dtype=torch.bool, device=mz.device)
         key_pad = torch.cat([cond_mask, peak_mask], dim=1)   # True = pad
@@ -301,7 +416,12 @@ class SpectrumEncoder(nn.Module):
                 fp = self.diag_fp(mz[:, s], intensity[:, s], peak_mask[:, s],
                                   prec_s, batch["polarity"][:, s])
                 cond = torch.cat([cond[:, :1] + fp[:, None, :], cond[:, 1:]], dim=1)
-            pk = self._embed_peaks(mz[:, s], intensity[:, s], prec_s) + self.slot_emb[s]  # (B, P, d)
+            cond = self._append_global(cond, mz[:, s], intensity[:, s],
+                                       peak_mask[:, s], prec_s,
+                                       batch["polarity"][:, s], B)         # (B, N_COND, d)
+            pk = self._embed_peaks(mz[:, s], intensity[:, s], prec_s,
+                                   peak_mask=peak_mask[:, s],
+                                   polarity=batch["polarity"][:, s]) + self.slot_emb[s]  # (B, P, d)
             blocks.append(torch.cat([cond, pk], dim=1))                    # (B, N_COND+P, d)
             absent = ~present[:, s][:, None]                               # (B,1)
             cond_pad = absent.expand(B, self.N_COND)
