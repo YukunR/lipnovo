@@ -1,0 +1,106 @@
+# v6 clean-CAR arm: v5-D architecture (per-peak diag-ion encoder, NO class loss),
+# trained on the clean v6 corpus INCLUDING the re-mined independent-lab CAR fit rows.
+# Matched twin of configs/v6-cleandrop.yaml (identical except car_fit_treatment).
+data:
+  curated_dir: D:/TYX/LipidDatabase/out/2_curated_v6
+  processed_dir: D:/TYX/LipNovo/data_processed_pairs_v6
+  vocab_path: D:/TYX/LipNovo/data_processed/vocab.json
+  class_mass_path: D:/TYX/LipNovo/data_processed/class_mass.json
+  class_chaincount_path: D:/TYX/LipNovo/data_processed/class_chaincount.json
+  class_exact_mass_path: D:/TYX/LipNovo/data_processed/class_exact_mass.json
+  class_diagnostic_ions_path: D:/TYX/LipNovo/data_processed/class_diagnostic_ions_v6.json
+  class_ontology_path: D:/TYX/LipNovo/data_processed/class_ontology.json
+  grouped_split_path: D:/TYX/LipNovo/data_processed/grouped_split_v6.json
+  max_peaks: 128
+  max_tokens: 40
+  pair_spectra: true
+  pair_dropout: 0.1
+  # v6 A/B lever: 'cleanCAR' includes the re-mined CAR fit rows in training;
+  # 'cleandrop' masks them out. Everything else identical -> isolates the data effect.
+  car_fit_treatment: cleanCAR
+model:
+  d_model: 256
+  n_heads: 8
+  ffn_mult: 4
+  enc_layers: 6
+  dec_layers: 6
+  max_pos: 64
+  dropout: 0.1
+  mz_encoding: fourier
+  fourier_min_wavelength: 0.005
+  fourier_max_wavelength: 4000.0
+  use_isab: false
+  isab_inducing: 32
+  mass_head: false
+  adduct_head: true
+  class_head: false
+  perpeak_diag_feats: true
+  global_cooccur_token: false
+  global_cooccur_dummy: false
+  class_logits_source: head
+train:
+  batch_size: 128
+  grad_accum: 1
+  lr: 0.0004
+  warmup_steps: 4000
+  max_steps: 360000
+  lr_decay: true
+  lr_min_ratio: 0.05
+  weight_decay: 1.0e-05
+  label_smoothing: 0.1
+  clip_grad: 1.0
+  amp: true
+  adduct_dropout: 0.5
+  polarity_dropout: 0.3
+  init_from: null
+  num_workers: 6
+  log_every: 50
+  val_every: 2000
+  decode_val_every: 8000
+  decode_val_size: 512
+  ckpt_every: 4000
+  keep_periodic: true
+  resume: null
+  seed: 17
+  out_dir: D:/TYX/LipNovo/runs/v6-cleanCAR
+loss:
+  w_ce: 1.0
+  w_mass: 0.0
+  w_sum: 0.05
+  w_adduct: 0.5
+  sum_ramp_steps: 4000
+  w_recon: 0.0
+  experimental_weight: 1.0
+  mass_loss: da
+  mass_beta_ppm: 3000.0
+  mass_ramp_steps: 4000
+  mass_ppm_clamp: 1000000.0
+  class_total_weight: 0.0
+augment:
+  enabled: true
+  peak_dropout: 0.1
+  min_keep_peaks: 1
+  remove_low_intensity_p: 0.1
+  mz_jitter_ppm: 3.0
+  intensity_jitter: 0.1
+  intensity_logwarp: 0.0
+  noise_peaks_max: 3
+  noise_peak_intensity: 0.05
+decode:
+  beam_size: 5
+  max_len: 40
+  mass_rerank: true
+  mass_ppm_tol: 10.0
+  mass_penalty: 2.0
+  mass_constrain_sum: true
+  infer_adduct: true
+  adduct_mode: single
+  adduct_prior_weight: 1.0
+confidence:
+  hidden: 128
+  layers: 2
+  dropout: 0.1
+  lr: 0.001
+  epochs: 20
+  batch_size: 256
+  out_dir: D:/TYX/LipNovo/runs/v6-cleanCAR_confidence

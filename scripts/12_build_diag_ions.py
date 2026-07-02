@@ -60,6 +60,8 @@ def _load_shard(d: Path):
         "class_id": np.load(d / "class_id.npy", mmap_mode="r"),
         "polarity": np.load(d / "polarity.npy", mmap_mode="r"),
         "label_source": np.load(d / "label_source.npy", mmap_mode="r"),
+        "inchikey_id": np.load(d / "inchikey_id.npy", mmap_mode="r"),
+        "adduct": np.load(d / "adduct.npy", mmap_mode="r"),
         # class_id indexes THIS shard's own legend (order differs across splits!)
         "classes": json.loads((d / "meta.json").read_text())["classes"],
     }
@@ -252,6 +254,179 @@ def probe(val_dir: Path, table: dict, pol_legend, ls_legend,
             print(f"  classes with NO table entry: {sorted(missing)}")
 
 
+# ---------------------------------------------------------------------------
+# v6.1 GATE B0 — targeted single-cell mining with molecule + lab dedup
+# ---------------------------------------------------------------------------
+def _target_row_labs(curated_dir, split: str, target_class: str, max_peaks: int):
+    """``{fit-shard-row-index: [source_lab_id, ...]}`` for ``target_class`` rows.
+
+    Replays :func:`preprocess.build_split`'s keep filter (non-empty target_tokens
+    AND non-empty selected peaks) so the k-th kept record aligns 1:1 with shard
+    row k, and records the contributing labs (CAR carries ``source_lab_ids`` as a
+    list; fall back to ``source_lab_id``/``source``). Only target-class rows are
+    stored; other rows just advance the counter to keep the alignment exact.
+    """
+    from lipnovo.data.preprocess import _select_peaks           # exact same keep logic
+    from lipnovo.utils import iter_jsonl
+    path = Path(curated_dir) / f"{split}.jsonl"
+    out: dict[int, list] = {}
+    if not path.exists():
+        return out
+    k = 0
+    for rec in iter_jsonl(path):
+        lab = rec.get("label") or {}
+        tt = lab.get("target_tokens") or []
+        if not tt:
+            continue
+        mz, it = _select_peaks(rec.get("mz") or [],
+                               rec.get("normalized_intensity") or rec.get("intensity") or [],
+                               max_peaks)
+        if mz.size == 0:
+            continue
+        if (lab.get("main_class") or lab.get("lipid_class")) == target_class:
+            labs = rec.get("source_lab_ids")
+            if not labs:
+                one = rec.get("source_lab_id") or rec.get("source")
+                labs = [one] if one else []
+            out[k] = sorted({str(x) for x in labs})
+        k += 1
+    return out
+
+
+def mine_cell(cfg, gsplit, target_class: str, target_pol: str,
+              pol_legend, ls_legend, args):
+    """Mine ONLY the (target_class, target_pol) diagnostic cell, molecule-deduped.
+
+    freq/spec are computed over DISTINCT MOLECULES (inchikey block; missing-key
+    rows counted individually) so replicate spectra of one molecule cannot inflate
+    a feature; a candidate ion is kept only if it appears in >= ``cell_min_labs``
+    distinct ``source_lab_id``s (guards against a single lab's instrument peak).
+    Basis = ``cell_treatment`` fit-train (default cleanCAR) so the negative CAR the
+    model actually trains on is used; still fit-train only (no DEV/TEST leakage).
+    """
+    proc = Path(cfg["data"]["processed_dir"])
+    max_peaks = cfg["data"]["max_peaks"]
+    from lipnovo.grouped_split import fit_train_mask_v6, _all_axis_rows
+
+    mols_in = defaultdict(set)      # feature -> {molkey} in target class
+    mols_out = defaultdict(set)     # feature -> {molkey} in other classes (same pol)
+    labs_in = defaultdict(set)      # feature -> {source_lab_id} in target class
+    all_in, all_out = set(), set()
+    n_in_spec = 0
+    leak = 0
+
+    for sp in ("train", "val", "test"):
+        d = proc / sp
+        if not d.exists():
+            continue
+        sh = _load_shard(d)
+        classes = sh["classes"]
+        n = len(sh["peak_off"]) - 1
+        mask = fit_train_mask_v6(gsplit, sp, n, args.cell_treatment)
+        held = set(int(x) for x in _all_axis_rows(gsplit, sp))     # leakage guard
+        row_labs = _target_row_labs(cfg["data"]["curated_dir"], sp, target_class, max_peaks)
+        for i in range(n):
+            if not mask[i]:
+                continue
+            if ls_legend[int(sh["label_source"][i])] not in MINE_SOURCES:
+                continue
+            if pol_legend[int(sh["polarity"][i])] != target_pol:
+                continue
+            cls = classes[int(sh["class_id"][i])]
+            ikid = int(sh["inchikey_id"][i])
+            molkey = ikid if ikid > 0 else (sp, i)          # id 0 = missing -> per-row
+            feats = _row_features(sh, i)
+            if not feats:
+                continue
+            if cls == target_class:
+                if i in held:
+                    leak += 1
+                all_in.add(molkey)
+                n_in_spec += 1
+                labs = row_labs.get(i, [])
+                for f in feats:
+                    mols_in[f].add(molkey)
+                    labs_in[f].update(labs)
+            else:
+                all_out.add(molkey)
+                for f in feats:
+                    mols_out[f].add(molkey)
+
+    assert leak == 0, f"LEAKAGE: {leak} held-out rows entered the {target_class}/{target_pol} cell"
+    n_in, n_out = len(all_in), len(all_out)
+    print(f"\n[append-cell {target_class}:{target_pol}] basis={args.cell_treatment} "
+          f"in-class: {n_in_spec} spectra / {n_in} molecules ; "
+          f"other-{target_pol}: {n_out} molecules")
+    if n_in_spec < args.cell_min_spec:
+        print(f"  UNDERPOWERED: {n_in_spec} < --cell-min-spec {args.cell_min_spec}; no cell mined")
+        return []
+
+    scored = []
+    for f, ins in mols_in.items():
+        freq = len(ins) / max(n_in, 1)
+        freq_out = len(mols_out.get(f, ())) / max(n_out, 1)
+        spec = freq / (freq + freq_out + 1e-9)
+        nlabs = len(labs_in.get(f, ()))
+        if freq >= args.min_freq and spec >= args.min_spec and nlabs >= args.cell_min_labs:
+            scored.append((freq * spec, f, freq, freq_out, spec, nlabs))
+    scored.sort(reverse=True)
+
+    kept = []
+    for sc in scored:
+        _, f, fr, fo, sp_, nl = sc
+        if any(f[0] == g[1][0] and abs(f[1] - g[1][1]) <= TOL_BINS for g in kept):
+            continue
+        kept.append(sc)
+        if len(kept) >= args.top_k:
+            break
+
+    print(f"  candidates passing freq>={args.min_freq} spec>={args.min_spec} "
+          f"labs>={args.cell_min_labs}: {len(kept)}")
+    print(f"  {'kind':<5}{'value':>10}{'freq':>8}{'freq_out':>10}{'spec':>8}{'#labs':>7}")
+    for _, f, fr, fo, sp_, nl in kept:
+        print(f"  {f[0]:<5}{f[1]*BIN:>10.4f}{fr:>8.3f}{fo:>10.3f}{sp_:>8.3f}{nl:>7d}")
+    return [{"kind": f[0], "ibin": f[1], "value": round(f[1] * BIN, 4),
+             "freq": round(fr, 3), "freq_out": round(fo, 3), "spec": round(sp_, 3),
+             "n_labs": nl}
+            for _, f, fr, fo, sp_, nl in kept]
+
+
+def run_append_cell(cfg, args):
+    """GATE B0 entry: mine one cell and (unless --no-write) append it to a copy of
+    the base table, leaving every other cell byte-identical."""
+    from lipnovo.grouped_split import load_grouped_split
+    assert args.base_table, "--append-cell requires --base-table"
+    target_class, target_pol = args.append_cell.split(":", 1)
+    proc = Path(cfg["data"]["processed_dir"])
+    meta = json.loads((proc / "train" / "meta.json").read_text())
+    pol_legend, ls_legend = meta["polarity"], meta["label_source"]
+    gs = load_grouped_split(args.grouped_split or cfg["data"]["grouped_split_path"])
+    assert gs and gs.get("version", 1) >= 2, "need a v6 (schema>=2) grouped split"
+
+    entries = mine_cell(cfg, gs, target_class, target_pol, pol_legend, ls_legend, args)
+
+    base = json.loads(Path(args.base_table).read_text())
+    if not entries:
+        print(f"\nGATE B0 FAIL: no {args.append_cell} feature survived -> table cannot fix "
+              f"it; do NOT run arms B/A+B (lever is data collection / charge-aware decode).")
+        return
+    print(f"\nGATE B0 PASS: {len(entries)} {args.append_cell} feature(s).")
+    if args.no_write:
+        print("(--no-write: not writing the augmented table)")
+        return
+    base["classes"].setdefault(target_class, {})[target_pol] = entries
+    base.setdefault("params", {})[f"append_cell_{args.append_cell}"] = {
+        "cell_min_spec": args.cell_min_spec, "cell_min_labs": args.cell_min_labs,
+        "min_freq": args.min_freq, "min_spec": args.min_spec,
+        "treatment": args.cell_treatment, "base_hash": base.get("hash")}
+    base["hash"] = hashlib.sha1(
+        json.dumps(base["classes"], sort_keys=True).encode()).hexdigest()
+    out_path = Path(args.out) if args.out else \
+        Path(cfg["data"]["class_mass_path"]).parent / "class_diagnostic_ions_v6_negcar.json"
+    out_path.write_text(json.dumps(base, indent=0), encoding="utf-8")
+    print(f"wrote {out_path}  (new hash {base['hash'][:12]}; base was {args.base_table})")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/v4-combo.yaml")
@@ -274,9 +449,25 @@ def main() -> None:
                          "use a v5-specific path to avoid overwriting the v4 table)")
     ap.add_argument("--eval-sample", type=int, default=0,
                     help="subsample eval-split rows for the probe (0=all; use for the train/in-silico gate)")
+    # --- v6.1 GATE B0: targeted single-(class,polarity)-cell append -----------
+    ap.add_argument("--append-cell", default=None,
+                    help="CLASS:POLARITY (e.g. 'CAR:negative'): mine ONLY this cell at a "
+                         "lowered floor and append it to --base-table, leaving every other "
+                         "cell byte-identical. Molecule-deduped freq/spec + >=N-lab support.")
+    ap.add_argument("--base-table", default=None,
+                    help="existing table JSON to append the cell into (required with --append-cell)")
+    ap.add_argument("--cell-min-spec", type=int, default=15,
+                    help="min experimental spectra in the target cell to attempt mining")
+    ap.add_argument("--cell-min-labs", type=int, default=2,
+                    help="min distinct source_lab_ids a candidate ion must appear in")
+    ap.add_argument("--cell-treatment", default="cleanCAR",
+                    help="fit_train_mask_v6 treatment for the cell basis (cleanCAR|cleandrop)")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.append_cell:
+        run_append_cell(cfg, args)
+        return
     proc = Path(cfg["data"]["processed_dir"])
     vocab = Vocab.load(cfg["data"]["vocab_path"])
     meta = json.loads((proc / "train" / "meta.json").read_text())
@@ -287,18 +478,24 @@ def main() -> None:
     # (minus leaked twins) PLUS the fit-role experimental val/test rows; without
     # one we fall back to the legacy train-only mining.
     import numpy as _np
-    from lipnovo.grouped_split import load_grouped_split, fit_train_mask
+    from lipnovo.grouped_split import load_grouped_split, fit_train_mask, fit_train_mask_v6
     shards = []
     gsplit = load_grouped_split(args.grouped_split) if args.grouped_split else None
     if gsplit is not None:
+        v6 = gsplit.get("version", 1) >= 2
         for sp in ("train", "val", "test"):
             d = proc / sp
             if not d.exists():
                 continue
             n = len(_np.load(d / "peak_off.npy")) - 1
-            shards.append((d, fit_train_mask(gsplit, sp, n)))
+            # v6: mine on the TREATMENT-FREE (clean-drop) basis so the shared table
+            # never encodes the re-mined CAR that distinguishes the A/B arms.
+            mask = (fit_train_mask_v6(gsplit, sp, n, "cleandrop") if v6
+                    else fit_train_mask(gsplit, sp, n))
+            shards.append((d, mask))
         print(f"mining diagnostic ions from FIT-TRAIN rows of "
-              f"{[s[0].name for s in shards]} (grouped split {Path(args.grouped_split).name})")
+              f"{[s[0].name for s in shards]} (grouped split {Path(args.grouped_split).name}"
+              f"{', treatment-free clean-drop basis' if v6 else ''})")
     else:
         shards = [(proc / "train", None)]
         print(f"mining diagnostic ions from {proc/'train'} (experimental rows only, no grouped split)")

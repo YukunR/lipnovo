@@ -52,9 +52,21 @@ def build_loaders(cfg: dict, vocab: Vocab):
     if gsp and Path(gsp).exists():
         from .grouped_split import load_grouped_split
         gs = load_grouped_split(gsp)
-        drop_train = gs.get("drop_train") if gs else None
-        if drop_train:
-            print(f"[grouped-split] fit-train excludes {len(drop_train)} leaked-twin train rows")
+        if gs and gs.get("version", 1) >= 2:
+            # v6 three-axis manifest: fit-train excludes every held-out eval row
+            # (all axes), mirror-leak extras, structural twins, and — for the
+            # 'cleandrop' baseline — the re-mined CAR treatment set.
+            from .grouped_split import fit_train_mask_v6
+            treat = cfg["data"].get("car_fit_treatment", "cleanCAR")
+            n_tr = int(gs["n"]["train"])
+            keep_mask = fit_train_mask_v6(gs, "train", n_tr, treat)
+            drop_train = np.where(~keep_mask)[0].tolist()
+            print(f"[grouped-split v2/{treat}] fit-train excludes {len(drop_train)} "
+                  f"train rows (held-out + treatment)")
+        else:
+            drop_train = gs.get("drop_train") if gs else None
+            if drop_train:
+                print(f"[grouped-split] fit-train excludes {len(drop_train)} leaked-twin train rows")
     if pair:
         train_ds = PairedLipidDataset(proc / "train", vocab, augment=cfg["augment"],
                                       max_tokens=cfg["data"]["max_tokens"], seed=tcfg["seed"],
